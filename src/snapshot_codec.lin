@@ -13,6 +13,8 @@ import core.math
 const SNAPSHOT_VER: U16 = 1u16
 const KIND_FLAT: U8 = 1u8
 const KIND_HNSW: U8 = 2u8
+const FLAG_SQ8: U8 = 1u8
+const FLAG_F16: U8 = 2u8
 const HEADER_LEN: I64 = 26
 
 fun F32ToU32Bits(v: F32) -> U32 {
@@ -50,6 +52,10 @@ fun PutI64LE(dst: List[U8], v: I64) {
 
 fun PutF32LE(dst: List[U8], v: F32) {
 	PutU32LE(dst, F32ToU32Bits(v))
+}
+
+fun PutF16LE(dst: List[U8], v: F16) {
+	PutU16LE(dst, v.ToBits())
 }
 
 fun PutStr(dst: List[U8], s: String) {
@@ -119,6 +125,15 @@ def BufReader {
 			return .Err(VecError.New(.Corrupt, "snapshot contains non-finite float"))
 		}
 		.Ok(f)
+	}
+
+	fun ReadF16LE(var self) -> F16 ! VecError {
+		let u = try self.ReadU16LE()
+		let h = F16.FromBits(u)
+		if !math.IsFinite(h as F64) {
+			return .Err(VecError.New(.Corrupt, "snapshot contains non-finite F16 float"))
+		}
+		.Ok(h)
 	}
 
 	fun ReadStr(var self) -> String ! VecError {

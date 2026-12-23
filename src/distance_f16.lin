@@ -1,0 +1,232 @@
+//! Native IEEE-754 binary16 (`F16`) quantization and SIMD-accelerated distance kernels.
+//!
+//! Stores 2 bytes/dimension (exact 2× payload reduction vs `F32`) with far higher dynamic
+//! range and precision than SQ8. Conversions use Lin 0.21.0's native `F16` type (ARM64 `FCVT` /
+//! x86-64-v3 `F16C` hardware conversion with single-rounded zero-GC soft fallback).
+
+import core.math
+import core.simd
+
+/// Converts a finite `F32` value to `F16`, clamping overflow into `[F16.MIN, F16.MAX]`.
+@NoGC
+@Inline
+pub fun F16EncodeValue(x: F32) -> F16 {
+	let h = x as F16
+	if math.IsFinite(h as F64) { return h }
+	if x < 0.0 as F32 {
+		F16.MIN
+	} else {
+		F16.MAX
+	}
+}
+
+/// Quantizes `src[0..dim]` to native IEEE-754 `F16` (clamping finite overflow) and appends to `dst`.
+pub fun F16EncodeAppend(src: Slice[F32], dst: List[F16], dim: I64) {
+	dst.Reserve(dim)
+	var i: I64 = 0
+	for i < dim {
+		dst.Push(F16EncodeValue(src[i]))
+		i += 1
+	}
+}
+
+/// Converts a single `F16` value back to `F32`.
+@NoGC
+@Inline
+pub fun F16Dequant(h: F16) -> F32 {
+	h as F32
+}
+
+/// Naive scalar asymmetric dot product between an `F32` query and an `F16` vector.
+@NoGC
+fun DotF16F32AtScalar(query: Slice[F32], data: Slice[F16], dOff: I64, dim: I64) -> F32 {
+	var s0: F32 = 0.0 as F32
+	var s1: F32 = 0.0 as F32
+	var s2: F32 = 0.0 as F32
+	var s3: F32 = 0.0 as F32
+	var i: I64 = 0
+	let limit = dim - (dim & 3)
+	for i < limit {
+		s0 += query[i] * data[dOff + i] as F32
+		s1 += query[i + 1] * data[dOff + i + 1] as F32
+		s2 += query[i + 2] * data[dOff + i + 2] as F32
+		s3 += query[i + 3] * data[dOff + i + 3] as F32
+		i += 4
+	}
+	var sum = s0 + s1 + (s2 + s3)
+	for i < dim {
+		sum += query[i] * data[dOff + i] as F32
+		i += 1
+	}
+	sum
+}
+
+/// Asymmetric dot product between an `F32` query slice and an `F16`-encoded vector.
+@NoGC
+pub fun DotF16F32At(query: Slice[F32], data: Slice[F16], dOff: I64, dim: I64) -> F32 {
+	if UseSimdF32x4() {
+		var acc = simd.F32x4.Zero()
+		var i: I64 = 0
+		let limit = dim - (dim & 3)
+		for i < limit {
+			let vq = simd.F32x4.New(query[i], query[i + 1], query[i + 2], query[i + 3])
+			let vd = simd.F32x4.New(data[dOff + i] as F32, data[dOff + i + 1] as F32, data[dOff + i + 2] as F32, data[dOff + i + 3] as F32)
+			acc = vq.Fma(vd, acc)
+			i += 4
+		}
+		var sum = acc.Sum()
+		for i < dim {
+			sum += query[i] * data[dOff + i] as F32
+			i += 1
+		}
+		sum
+	} else {
+		DotF16F32AtScalar(query, data, dOff, dim)
+	}
+}
+
+/// Naive scalar asymmetric squared L2 distance between an `F32` query and an `F16` vector.
+@NoGC
+fun L2SqF16F32AtScalar(query: Slice[F32], data: Slice[F16], dOff: I64, dim: I64) -> F32 {
+	var s0: F32 = 0.0 as F32
+	var s1: F32 = 0.0 as F32
+	var s2: F32 = 0.0 as F32
+	var s3: F32 = 0.0 as F32
+	var i: I64 = 0
+	let limit = dim - (dim & 3)
+	for i < limit {
+		let d0 = query[i] - data[dOff + i] as F32
+		let d1 = query[i + 1] - data[dOff + i + 1] as F32
+		let d2 = query[i + 2] - data[dOff + i + 2] as F32
+		let d3 = query[i + 3] - data[dOff + i + 3] as F32
+		s0 += d0 * d0
+		s1 += d1 * d1
+		s2 += d2 * d2
+		s3 += d3 * d3
+		i += 4
+	}
+	var sum = s0 + s1 + (s2 + s3)
+	for i < dim {
+		let d = query[i] - data[dOff + i] as F32
+		sum += d * d
+		i += 1
+	}
+	sum
+}
+
+/// Asymmetric squared L2 distance between an `F32` query slice and an `F16`-encoded vector.
+@NoGC
+pub fun L2SqF16F32At(query: Slice[F32], data: Slice[F16], dOff: I64, dim: I64) -> F32 {
+	if UseSimdF32x4() {
+		var acc = simd.F32x4.Zero()
+		var i: I64 = 0
+		let limit = dim - (dim & 3)
+		for i < limit {
+			let vq = simd.F32x4.New(query[i], query[i + 1], query[i + 2], query[i + 3])
+			let vd = simd.F32x4.New(data[dOff + i] as F32, data[dOff + i + 1] as F32, data[dOff + i + 2] as F32, data[dOff + i + 3] as F32)
+			let diff = vq.Sub(vd)
+			acc = diff.Fma(diff, acc)
+			i += 4
+		}
+		var sum = acc.Sum()
+		for i < dim {
+			let d = query[i] - data[dOff + i] as F32
+			sum += d * d
+			i += 1
+		}
+		sum
+	} else {
+		L2SqF16F32AtScalar(query, data, dOff, dim)
+	}
+}
+
+/// Symmetric dot product between two `F16`-encoded vectors accumulated in `F32`.
+@NoGC
+pub fun DotF16PairAt(data: Slice[F16], aOff: I64, bOff: I64, dim: I64) -> F32 {
+	if UseSimdF32x4() {
+		var acc = simd.F32x4.Zero()
+		var i: I64 = 0
+		let limit = dim - (dim & 3)
+		for i < limit {
+			let va = simd.F32x4.New(data[aOff + i] as F32, data[aOff + i + 1] as F32, data[aOff + i + 2] as F32, data[aOff + i + 3] as F32)
+			let vb = simd.F32x4.New(data[bOff + i] as F32, data[bOff + i + 1] as F32, data[bOff + i + 2] as F32, data[bOff + i + 3] as F32)
+			acc = va.Fma(vb, acc)
+			i += 4
+		}
+		var sum = acc.Sum()
+		for i < dim {
+			sum += data[aOff + i] as F32 * data[bOff + i] as F32
+			i += 1
+		}
+		sum
+	} else {
+		var s0: F32 = 0.0 as F32
+		var s1: F32 = 0.0 as F32
+		var s2: F32 = 0.0 as F32
+		var s3: F32 = 0.0 as F32
+		var i: I64 = 0
+		let limit = dim - (dim & 3)
+		for i < limit {
+			s0 += data[aOff + i] as F32 * data[bOff + i] as F32
+			s1 += data[aOff + i + 1] as F32 * data[bOff + i + 1] as F32
+			s2 += data[aOff + i + 2] as F32 * data[bOff + i + 2] as F32
+			s3 += data[aOff + i + 3] as F32 * data[bOff + i + 3] as F32
+			i += 4
+		}
+		var sum = s0 + s1 + (s2 + s3)
+		for i < dim {
+			sum += data[aOff + i] as F32 * data[bOff + i] as F32
+			i += 1
+		}
+		sum
+	}
+}
+
+/// Symmetric squared L2 distance between two `F16`-encoded vectors accumulated in `F32`.
+@NoGC
+pub fun L2SqF16PairAt(data: Slice[F16], aOff: I64, bOff: I64, dim: I64) -> F32 {
+	if UseSimdF32x4() {
+		var acc = simd.F32x4.Zero()
+		var i: I64 = 0
+		let limit = dim - (dim & 3)
+		for i < limit {
+			let va = simd.F32x4.New(data[aOff + i] as F32, data[aOff + i + 1] as F32, data[aOff + i + 2] as F32, data[aOff + i + 3] as F32)
+			let vb = simd.F32x4.New(data[bOff + i] as F32, data[bOff + i + 1] as F32, data[bOff + i + 2] as F32, data[bOff + i + 3] as F32)
+			let diff = va.Sub(vb)
+			acc = diff.Fma(diff, acc)
+			i += 4
+		}
+		var sum = acc.Sum()
+		for i < dim {
+			let d = data[aOff + i] as F32 - data[bOff + i] as F32
+			sum += d * d
+			i += 1
+		}
+		sum
+	} else {
+		var s0: F32 = 0.0 as F32
+		var s1: F32 = 0.0 as F32
+		var s2: F32 = 0.0 as F32
+		var s3: F32 = 0.0 as F32
+		var i: I64 = 0
+		let limit = dim - (dim & 3)
+		for i < limit {
+			let d0 = data[aOff + i] as F32 - data[bOff + i] as F32
+			let d1 = data[aOff + i + 1] as F32 - data[bOff + i + 1] as F32
+			let d2 = data[aOff + i + 2] as F32 - data[bOff + i + 2] as F32
+			let d3 = data[aOff + i + 3] as F32 - data[bOff + i + 3] as F32
+			s0 += d0 * d0
+			s1 += d1 * d1
+			s2 += d2 * d2
+			s3 += d3 * d3
+			i += 4
+		}
+		var sum = s0 + s1 + (s2 + s3)
+		for i < dim {
+			let d = data[aOff + i] as F32 - data[bOff + i] as F32
+			sum += d * d
+			i += 1
+		}
+		sum
+	}
+}

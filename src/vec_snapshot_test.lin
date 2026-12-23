@@ -13,6 +13,7 @@ fun TestSnapshotRoundTrip(t: ^testing.Test) {
 	let flatPath = path.Path.New(dir).Join("flat.lvec").AsString()
 	let hnswPath = path.Path.New(dir).Join("hnsw.lvec").AsString()
 	let hnswSq8Path = path.Path.New(dir).Join("hnsw_sq8.lvec").AsString()
+	let hnswF16Path = path.Path.New(dir).Join("hnsw_f16.lvec").AsString()
 	let emptyPath = path.Path.New(dir).Join("empty.lvec").AsString()
 
 	// Empty HNSW snapshot round-trip
@@ -43,6 +44,15 @@ fun TestSnapshotRoundTrip(t: ^testing.Test) {
 		useSq8: true
 		seed: 5u64
 	}))
+	var hnswF16 = t.AssertOk(HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .Cosine
+		m: 8
+		efConstruction: 64
+		efSearch: 32
+		useF16: true
+		seed: 5u64
+	}))
 
 	var i: I64 = 0
 	for i < 80 {
@@ -52,26 +62,33 @@ fun TestSnapshotRoundTrip(t: ^testing.Test) {
 		t.AssertOk(flat.Insert(i, vs, meta))
 		t.AssertOk(hnsw.Insert(i, vs, meta))
 		t.AssertOk(hnswSq8.Insert(i, vs, meta))
+		t.AssertOk(hnswF16.Insert(i, vs, meta))
 		i += 1
 	}
 	t.Assert(flat.Delete(5))
 	t.Assert(hnsw.Delete(5))
 	t.Assert(hnswSq8.Delete(5))
+	t.Assert(hnswF16.Delete(5))
 
 	// Save twice to exercise overwrite / rename replacement (C13).
 	t.AssertOk(flat.Save(flatPath))
 	t.AssertOk(flat.Save(flatPath))
 	t.AssertOk(hnsw.Save(hnswPath))
 	t.AssertOk(hnswSq8.Save(hnswSq8Path))
+	t.AssertOk(hnswF16.Save(hnswF16Path))
 
 	let flatLoaded = t.AssertOk(FlatIndex.Load(flatPath))
 	let hnswLoaded = t.AssertOk(HnswIndex.Load(hnswPath))
 	let sq8Loaded = t.AssertOk(HnswIndex.Load(hnswSq8Path))
+	let f16Loaded = t.AssertOk(HnswIndex.Load(hnswF16Path))
 
 	t.Equal(flatLoaded.Len(), 79)
 	t.Equal(hnswLoaded.Len(), 79)
 	t.Equal(sq8Loaded.Len(), 79)
+	t.Equal(f16Loaded.Len(), 79)
 	t.Assert(sq8Loaded.IsSq8())
+	t.Assert(f16Loaded.IsF16())
+	t.Assert(!f16Loaded.IsSq8())
 
 	let q = MakeRandVec(var rng, dim)
 	let qs = q.AsSlice()
@@ -104,6 +121,16 @@ fun TestSnapshotRoundTrip(t: ^testing.Test) {
 	for i < s1.Len() {
 		t.Equal(s1[i].id, s2[i].id)
 		t.Assert(ApproxEqF32(s1[i].score, s2[i].score, 1e-6 as F32))
+		i += 1
+	}
+
+	let r1 = t.AssertOk(hnswF16.Search(qs, 5))
+	let r2 = t.AssertOk(f16Loaded.Search(qs, 5))
+	t.Equal(r1.Len(), r2.Len())
+	i = 0
+	for i < r1.Len() {
+		t.Equal(r1[i].id, r2[i].id)
+		t.Assert(ApproxEqF32(r1[i].score, r2[i].score, 1e-6 as F32))
 		i += 1
 	}
 }
@@ -171,6 +198,22 @@ fun TestAdversarialCorruptSnapshots(t: ^testing.Test) {
 	t.AssertOk(fs.WriteBytes(trailPath, trailBuf.AsSlice()))
 	let eTrail = t.AssertErr(FlatIndex.Load(trailPath))
 	t.Assert(eTrail.kind == .Corrupt)
+
+	// Conflicting SQ8+F16 flags (3u8) with valid CRC32
+	let badFlagsBuf = List[U8].WithCapacity(goodBytes.Len())
+	for b in goodBytes {
+		badFlagsBuf.Push(b)
+	}
+	badFlagsBuf[16] = 3u8
+	let fcrc = hash.Crc32(badFlagsBuf.AsSlice()[10..badFlagsBuf.Len()])
+	badFlagsBuf[6] = (fcrc & 0xFFu32) as U8
+	badFlagsBuf[7] = (fcrc >> 8u32 & 0xFFu32) as U8
+	badFlagsBuf[8] = (fcrc >> 16u32 & 0xFFu32) as U8
+	badFlagsBuf[9] = (fcrc >> 24u32 & 0xFFu32) as U8
+	let badFlagsPath = path.Path.New(dir).Join("bad_flags.lvec").AsString()
+	t.AssertOk(fs.WriteBytes(badFlagsPath, badFlagsBuf.AsSlice()))
+	let eBadFlags = t.AssertErr(FlatIndex.Load(badFlagsPath))
+	t.Assert(eBadFlags.kind == .Corrupt)
 
 	// Forged dim exceeding custom maxDim with valid CRC32
 	let eLim = t.AssertErr(FlatIndex.LoadWithLimits(goodPath, VecLimits{ maxDim: 2; maxVectors: 100 }))

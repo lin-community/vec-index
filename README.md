@@ -1,12 +1,12 @@
 # vec-index
 
-Pure Lin embedded vector search index supporting exact `FlatIndex`, flat-arena `HnswIndex`, SQ8 scalar quantization (4× vector payload reduction), metadata filtering, tombstones, and CRC32-verified single-file snapshots.
+Pure Lin embedded vector search index supporting exact `FlatIndex`, flat-arena `HnswIndex`, SIMD-accelerated distance kernels (`core.simd.{F32x4, F32x8}` gated by `core.cpu.Has(...)`), native IEEE-754 `F16` quantization (2× payload reduction) and SQ8 scalar quantization (4× payload reduction), metadata filtering, tombstones, and CRC32-verified single-file snapshots.
 
 Zero external dependencies. Pure Lin core runs on native, `wasm32`, and `js` targets (filesystem snapshot code in `src/snapshot.lin` and `src/snapshot_codec.lin` is isolated behind `@file:When(BuildTarget.HAS_FS)`).
 
 ## Requirements
 
-- Lin `>= 0.20.2` (`https://github.com/linlang-dev/lin`)
+- Lin `>= 0.21.0` (`https://github.com/linlang-dev/lin`)
 
 ## Installation
 
@@ -14,7 +14,7 @@ Because the package name contains a hyphen, use the underscore inline-table alia
 
 ```toml
 [dependencies]
-vec_index = { pkg = "lin-community/vec-index", version = ">=0.1.0" }
+vec_index = { pkg = "lin-community/vec-index", version = ">=0.2.0" }
 ```
 
 ## Quick Start
@@ -60,8 +60,8 @@ All `Search` and `SearchFiltered` results are ordered ascending (smaller `Search
 
 - Error types: `VecErrorKind` (`DimMismatch`, `InvalidVector`, `DuplicateId`, `NotFound`, `Corrupt`, `LimitExceeded`, `Io`), `VecError`
 - Configuration: `Metric` (`Cosine`, `L2`, `Dot`), `VecLimits` (`maxDim = 4096`, `maxVectors = 1000000`), `FlatOptions`, `HnswOptions`, `SearchHit`
-- Distance kernels (`@NoGC`, 4-way unrolled): `DotF32`, `DotF32At`, `L2SqF32`, `L2SqF32At`, `CosineDistF32`, `SumF32`, `NormSqF64`, `DotSq8F32At`, `L2SqSq8F32At`, `DotSq8PairAt`, `L2SqSq8PairAt`, `Sq8EncodeAppend`, `NormalizeAppend`, `Sq8Dequant`, `IsFiniteF32`, `ValidateVectorCode`
-- Indexes (`FlatIndex` / `HnswIndex`): `New(opts)`, `Insert(id, vec, meta)`, `Delete(id)`, `Search(query, k)`, `SearchFiltered(query, k, filter)`, `Len()`, `SlotCount()`, `Dim()`, `MetricKind()`, `IsSq8()`, and on `HAS_FS` targets `Save(path)`, `Load(path)`, `LoadWithLimits(path, limits)`
+- Distance kernels (`@NoGC`, `core.simd.{F32x4, F32x8}` gated by `core.cpu.Has(...)` with scalar fallback): `DotF32`, `DotF32At`, `L2SqF32`, `L2SqF32At`, `CosineDistF32`, `SumF32`, `NormSqF64`, `DotSq8F32At`, `L2SqSq8F32At`, `DotSq8PairAt`, `L2SqSq8PairAt`, `Sq8EncodeAppend`, `NormalizeAppend`, `Sq8Dequant`, `F16EncodeValue`, `F16EncodeAppend`, `F16Dequant`, `DotF16F32At`, `L2SqF16F32At`, `DotF16PairAt`, `L2SqF16PairAt`, `IsFiniteF32`, `ValidateVectorCode`
+- Indexes (`FlatIndex` / `HnswIndex`): `New(opts)`, `Insert(id, vec, meta)`, `Delete(id)`, `Search(query, k)`, `SearchFiltered(query, k, filter)`, `Len()`, `SlotCount()`, `Dim()`, `MetricKind()`, `IsSq8()`, `IsF16()`, and on `HAS_FS` targets `Save(path)`, `Load(path)`, `LoadWithLimits(path, limits)`
 
 ## Snapshot Format
 
@@ -81,24 +81,24 @@ lin test --no-cache --race -v .
 lin bench . --samples 5 --time 200ms
 ```
 
-Verified on `Lin 0.20.2` (`aarch64-macos`):
+Verified on `Lin 0.21.0` (`aarch64-macos`):
 - `lin fmt --check .`: PASS
 - `lin check --deny-warnings .`: PASS
-- `lin test --no-cache -v .`: 8/8 PASS (9.90s, 6.14s uncontended; `TestHnswRecall10k128D` runs on a fast `512 × 64D` clustered dataset — 16 centers, 40 queries, `m=8`, `efConstruction=48`, `efSearch=48` — asserting F32 Recall@10 ≥ 0.95 [observed 1.00], SQ8 Recall@10 ≥ 0.90 [observed 0.96], and exact 4× SQ8 payload byte reduction; full `10k × 128D` scale stays in `src/vec_index_bench_test.lin`)
-- `lin test --no-cache --race -v .`: 8/8 PASS (55.26s under contention, 39.16s uncontended, zero data races; `TestConcurrentSearchRace` uses a C19 non-serializing `Channel[I64].New(4)` token gate for `#ISSUE-061`/`#ISSUE-069`)
+- `lin test --no-cache -v .`: 13/13 PASS (3.24s; includes 260+ SIMD vs naive scalar differential checks across `F32x4`, `F32x8`, and scalar paths, native `F16` quantization differential & recall tests, and `TestHnswRecall10k128D` on `512 × 64D` clustered data)
+- `lin test --no-cache --race -v .`: 13/13 PASS (16.92s, zero data races; `TestConcurrentSearchRace` uses a C19 non-serializing `Channel[I64].New(4)` token gate for `#ISSUE-061`/`#ISSUE-069`)
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on `Lin 0.20.2` (`aarch64-macos`):
+Measured with `lin bench . --samples 5 --time 200ms` on `Lin 0.21.0` (`aarch64-macos`, `core.simd.F32x4` NEON path, zero new `unsafe`):
 
 | Benchmark | Median | Throughput | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| `BenchDot1536` | 42.8 us | 273.7 MB/s | 0 B | 0 |
-| `BenchFlatSearch10k_128D` | 32.3 ms | - | 22 B | 0 |
-| `BenchHnswSearch10k_128D` | 1.7 ms | - | 9.7 KB | 36 |
-| `BenchHnswInsert1k_128D` | 7.22 s | - | 1.5 MB | 1204 |
+| `BenchDot1536` | 5.6 us | 2.05 GB/s | 0 B | 0 |
+| `BenchFlatSearch10k_128D` | 6.3 ms | - | 2.2 KB | 21 |
+| `BenchHnswSearch10k_128D` | 561.7 us | - | 9.5 KB | 35 |
+| `BenchHnswInsert1k_128D` | 2.90 s | - | 1.5 MB | 1205 |
 
-Note: Pure safe `Slice` indexing in `Lin 0.20.2` emits per-element bounds checks, so `DotF32At` is slower than hand-tuned SIMD C/C++; `vec-index` avoids raw-pointer `unsafe` in distance kernels for safety and portability. `HnswIndex.Insert` reuses an epoch-based visited tracker and scratch heaps (`HnswScratch`), keeping `Search`/`SearchFiltered` strictly read-only and race-free.
+Note: Distance kernels use safe `core.simd.F32x4`/`F32x8` construction (`F32x4.New` / `F32x8.FromHalves`) with runtime `core.cpu.Has(...)` dispatch and zero `unsafe` in `src/distance.lin` and `src/distance_f16.lin`. `HnswIndex.Insert` reuses an epoch-based visited tracker and scratch heaps (`HnswScratch`), keeping `Search`/`SearchFiltered` strictly read-only and race-free.
 
 ## Known Limitations
 

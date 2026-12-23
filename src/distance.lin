@@ -1,6 +1,23 @@
-//! 4-way unrolled `@NoGC` distance kernels and SQ8 scalar quantization helpers.
+//! `@NoGC` SIMD-accelerated distance kernels (`core.simd.{F32x4, F32x8}` gated by
+//! `core.cpu.Has(...)` with portable scalar fallbacks) and SQ8 scalar quantization helpers.
 
+import core.cpu
 import core.math
+import core.simd
+
+/// Returns true when the current target supports 256-bit AVX2 `F32x8` kernels.
+@NoGC
+@Inline
+fun UseSimdF32x8() -> Bool {
+	BuildTarget.ARCH == .X86_64 && cpu.Has(.Avx2)
+}
+
+/// Returns true when the current target supports 128-bit `F32x4` SIMD kernels.
+@NoGC
+@Inline
+fun UseSimdF32x4() -> Bool {
+	BuildTarget.ARCH == .AArch64 && cpu.Has(.Asimd) || BuildTarget.ARCH == .X86_64 && cpu.Has(.Sse42) || BuildTarget.ARCH == .Wasm32
+}
 
 /// Returns true if `x` is a finite IEEE-754 `F32` (not `NaN`, `+Inf`, or `-Inf`).
 @NoGC
@@ -23,9 +40,11 @@ pub fun ValidateVectorCode(vec: Slice[F32], dim: I64) -> I64 {
 	0
 }
 
-/// Computes the dot product of `a[aOff..aOff+dim]` and `b[bOff..bOff+dim]` (4-way unrolled).
+// --- Dot product kernels ---
+
+/// Naive scalar dot product reference kernel.
 @NoGC
-pub fun DotF32At(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
+fun DotF32AtScalar(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
 	var s0: F32 = 0.0 as F32
 	var s1: F32 = 0.0 as F32
 	var s2: F32 = 0.0 as F32
@@ -47,16 +66,89 @@ pub fun DotF32At(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -
 	sum
 }
 
-/// Computes the dot product of two equal-length `F32` slices (4-way unrolled).
+/// 128-bit `core.simd.F32x4` dot product kernel (zero `unsafe`).
+@NoGC
+fun DotF32AtSimd4(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
+	var acc = simd.F32x4.Zero()
+	var i: I64 = 0
+	let limit = dim - (dim & 3)
+	for i < limit {
+		let va = simd.F32x4.New(a[aOff + i], a[aOff + i + 1], a[aOff + i + 2], a[aOff + i + 3])
+		let vb = simd.F32x4.New(b[bOff + i], b[bOff + i + 1], b[bOff + i + 2], b[bOff + i + 3])
+		acc = va.Fma(vb, acc)
+		i += 4
+	}
+	var sum = acc.Sum()
+	for i < dim {
+		sum += a[aOff + i] * b[bOff + i]
+		i += 1
+	}
+	sum
+}
+
+/// 256-bit `core.simd.F32x8` dot product kernel (zero `unsafe`).
+@NoGC
+fun DotF32AtSimd8(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
+	var acc = simd.F32x8.Zero()
+	var i: I64 = 0
+	let limit8 = dim - (dim & 7)
+	let useFma = BuildTarget.ARCH == .X86_64 && cpu.Has(.Avx2) && cpu.Has(.Fma)
+	if useFma {
+		for i < limit8 {
+			let va = simd.F32x8.FromHalves(simd.F32x4.New(a[aOff + i], a[aOff + i + 1], a[aOff + i + 2], a[aOff + i + 3]), simd.F32x4.New(a[aOff + i + 4], a[aOff + i + 5], a[aOff + i + 6], a[aOff + i + 7]))
+			let vb = simd.F32x8.FromHalves(simd.F32x4.New(b[bOff + i], b[bOff + i + 1], b[bOff + i + 2], b[bOff + i + 3]), simd.F32x4.New(b[bOff + i + 4], b[bOff + i + 5], b[bOff + i + 6], b[bOff + i + 7]))
+			acc = va.Fma(vb, acc)
+			i += 8
+		}
+	} else {
+		for i < limit8 {
+			let va = simd.F32x8.FromHalves(simd.F32x4.New(a[aOff + i], a[aOff + i + 1], a[aOff + i + 2], a[aOff + i + 3]), simd.F32x4.New(a[aOff + i + 4], a[aOff + i + 5], a[aOff + i + 6], a[aOff + i + 7]))
+			let vb = simd.F32x8.FromHalves(simd.F32x4.New(b[bOff + i], b[bOff + i + 1], b[bOff + i + 2], b[bOff + i + 3]), simd.F32x4.New(b[bOff + i + 4], b[bOff + i + 5], b[bOff + i + 6], b[bOff + i + 7]))
+			acc = acc.Add(va.Mul(vb))
+			i += 8
+		}
+	}
+	var sum = acc.Sum()
+	if i + 4 <= dim {
+		let va = simd.F32x4.New(a[aOff + i], a[aOff + i + 1], a[aOff + i + 2], a[aOff + i + 3])
+		let vb = simd.F32x4.New(b[bOff + i], b[bOff + i + 1], b[bOff + i + 2], b[bOff + i + 3])
+		sum += va.Dot(vb)
+		i += 4
+	}
+	for i < dim {
+		sum += a[aOff + i] * b[bOff + i]
+		i += 1
+	}
+	sum
+}
+
+/// Computes the dot product of `a[aOff..aOff+dim]` and `b[bOff..bOff+dim]`.
+///
+/// Dispatches to `core.simd.F32x8` (AVX2), `core.simd.F32x4` (NEON / SSE4.2 / WASM SIMD128),
+/// or the 4-way unrolled scalar fallback based on `core.cpu.Has(...)`.
+@NoGC
+pub fun DotF32At(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
+	if UseSimdF32x8() {
+		DotF32AtSimd8(a, aOff, b, bOff, dim)
+	} else if UseSimdF32x4() {
+		DotF32AtSimd4(a, aOff, b, bOff, dim)
+	} else {
+		DotF32AtScalar(a, aOff, b, bOff, dim)
+	}
+}
+
+/// Computes the dot product of two equal-length `F32` slices.
 @NoGC
 pub fun DotF32(a: Slice[F32], b: Slice[F32]) -> F32 {
 	let dim = if a.Len() < b.Len() { a.Len() } else { b.Len() }
 	DotF32At(a, 0, b, 0, dim)
 }
 
-/// Computes the squared Euclidean distance between `a[aOff..aOff+dim]` and `b[bOff..bOff+dim]`.
+// --- Squared Euclidean (L2) kernels ---
+
+/// Naive scalar squared L2 distance reference kernel.
 @NoGC
-pub fun L2SqF32At(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
+fun L2SqF32AtScalar(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
 	var s0: F32 = 0.0 as F32
 	var s1: F32 = 0.0 as F32
 	var s2: F32 = 0.0 as F32
@@ -83,6 +175,80 @@ pub fun L2SqF32At(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) 
 	sum
 }
 
+/// 128-bit `core.simd.F32x4` squared L2 distance kernel (zero `unsafe`).
+@NoGC
+fun L2SqF32AtSimd4(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
+	var acc = simd.F32x4.Zero()
+	var i: I64 = 0
+	let limit = dim - (dim & 3)
+	for i < limit {
+		let va = simd.F32x4.New(a[aOff + i], a[aOff + i + 1], a[aOff + i + 2], a[aOff + i + 3])
+		let vb = simd.F32x4.New(b[bOff + i], b[bOff + i + 1], b[bOff + i + 2], b[bOff + i + 3])
+		let diff = va.Sub(vb)
+		acc = diff.Fma(diff, acc)
+		i += 4
+	}
+	var sum = acc.Sum()
+	for i < dim {
+		let d = a[aOff + i] - b[bOff + i]
+		sum += d * d
+		i += 1
+	}
+	sum
+}
+
+/// 256-bit `core.simd.F32x8` squared L2 distance kernel (zero `unsafe`).
+@NoGC
+fun L2SqF32AtSimd8(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
+	var acc = simd.F32x8.Zero()
+	var i: I64 = 0
+	let limit8 = dim - (dim & 7)
+	let useFma = BuildTarget.ARCH == .X86_64 && cpu.Has(.Avx2) && cpu.Has(.Fma)
+	if useFma {
+		for i < limit8 {
+			let va = simd.F32x8.FromHalves(simd.F32x4.New(a[aOff + i], a[aOff + i + 1], a[aOff + i + 2], a[aOff + i + 3]), simd.F32x4.New(a[aOff + i + 4], a[aOff + i + 5], a[aOff + i + 6], a[aOff + i + 7]))
+			let vb = simd.F32x8.FromHalves(simd.F32x4.New(b[bOff + i], b[bOff + i + 1], b[bOff + i + 2], b[bOff + i + 3]), simd.F32x4.New(b[bOff + i + 4], b[bOff + i + 5], b[bOff + i + 6], b[bOff + i + 7]))
+			let diff = va.Sub(vb)
+			acc = diff.Fma(diff, acc)
+			i += 8
+		}
+	} else {
+		for i < limit8 {
+			let va = simd.F32x8.FromHalves(simd.F32x4.New(a[aOff + i], a[aOff + i + 1], a[aOff + i + 2], a[aOff + i + 3]), simd.F32x4.New(a[aOff + i + 4], a[aOff + i + 5], a[aOff + i + 6], a[aOff + i + 7]))
+			let vb = simd.F32x8.FromHalves(simd.F32x4.New(b[bOff + i], b[bOff + i + 1], b[bOff + i + 2], b[bOff + i + 3]), simd.F32x4.New(b[bOff + i + 4], b[bOff + i + 5], b[bOff + i + 6], b[bOff + i + 7]))
+			let diff = va.Sub(vb)
+			acc = acc.Add(diff.Mul(diff))
+			i += 8
+		}
+	}
+	var sum = acc.Sum()
+	if i + 4 <= dim {
+		let va = simd.F32x4.New(a[aOff + i], a[aOff + i + 1], a[aOff + i + 2], a[aOff + i + 3])
+		let vb = simd.F32x4.New(b[bOff + i], b[bOff + i + 1], b[bOff + i + 2], b[bOff + i + 3])
+		let diff = va.Sub(vb)
+		sum += diff.Dot(diff)
+		i += 4
+	}
+	for i < dim {
+		let d = a[aOff + i] - b[bOff + i]
+		sum += d * d
+		i += 1
+	}
+	sum
+}
+
+/// Computes the squared Euclidean distance between `a[aOff..aOff+dim]` and `b[bOff..bOff+dim]`.
+@NoGC
+pub fun L2SqF32At(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
+	if UseSimdF32x8() {
+		L2SqF32AtSimd8(a, aOff, b, bOff, dim)
+	} else if UseSimdF32x4() {
+		L2SqF32AtSimd4(a, aOff, b, bOff, dim)
+	} else {
+		L2SqF32AtScalar(a, aOff, b, bOff, dim)
+	}
+}
+
 /// Computes the squared Euclidean distance between two equal-length `F32` slices.
 @NoGC
 pub fun L2SqF32(a: Slice[F32], b: Slice[F32]) -> F32 {
@@ -90,9 +256,11 @@ pub fun L2SqF32(a: Slice[F32], b: Slice[F32]) -> F32 {
 	L2SqF32At(a, 0, b, 0, dim)
 }
 
-/// Computes the sum of elements in `a`.
+// --- Sum kernels ---
+
+/// Naive scalar sum reference kernel.
 @NoGC
-pub fun SumF32(a: Slice[F32]) -> F32 {
+fun SumF32Scalar(a: Slice[F32]) -> F32 {
 	var s0: F32 = 0.0 as F32
 	var s1: F32 = 0.0 as F32
 	var s2: F32 = 0.0 as F32
@@ -115,6 +283,63 @@ pub fun SumF32(a: Slice[F32]) -> F32 {
 	sum
 }
 
+/// 128-bit `core.simd.F32x4` sum kernel (zero `unsafe`).
+@NoGC
+fun SumF32Simd4(a: Slice[F32]) -> F32 {
+	var acc = simd.F32x4.Zero()
+	let dim = a.Len()
+	var i: I64 = 0
+	let limit = dim - (dim & 3)
+	for i < limit {
+		let va = simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3])
+		acc = acc.Add(va)
+		i += 4
+	}
+	var sum = acc.Sum()
+	for i < dim {
+		sum += a[i]
+		i += 1
+	}
+	sum
+}
+
+/// 256-bit `core.simd.F32x8` sum kernel (zero `unsafe`).
+@NoGC
+fun SumF32Simd8(a: Slice[F32]) -> F32 {
+	var acc = simd.F32x8.Zero()
+	let dim = a.Len()
+	var i: I64 = 0
+	let limit8 = dim - (dim & 7)
+	for i < limit8 {
+		let va = simd.F32x8.FromHalves(simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3]), simd.F32x4.New(a[i + 4], a[i + 5], a[i + 6], a[i + 7]))
+		acc = acc.Add(va)
+		i += 8
+	}
+	var sum = acc.Sum()
+	if i + 4 <= dim {
+		let va = simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3])
+		sum += va.Sum()
+		i += 4
+	}
+	for i < dim {
+		sum += a[i]
+		i += 1
+	}
+	sum
+}
+
+/// Computes the sum of elements in `a`.
+@NoGC
+pub fun SumF32(a: Slice[F32]) -> F32 {
+	if UseSimdF32x8() {
+		SumF32Simd8(a)
+	} else if UseSimdF32x4() {
+		SumF32Simd4(a)
+	} else {
+		SumF32Scalar(a)
+	}
+}
+
 /// Computes the L2 norm squared in `F64` to avoid `F32` overflow/underflow during normalization.
 @NoGC
 pub fun NormSqF64(a: Slice[F32]) -> F64 {
@@ -129,11 +354,11 @@ pub fun NormSqF64(a: Slice[F32]) -> F64 {
 	sum
 }
 
-/// Computes cosine distance `1.0 - dot(a, b) / (||a|| * ||b||)`.
-///
-/// Returns `1.0` if either vector has zero norm (never divides by zero or produces `NaN`).
+// --- Cosine distance kernels ---
+
+/// Scalar `F64`-accumulated cosine distance reference kernel (overflow/underflow safe).
 @NoGC
-pub fun CosineDistF32(a: Slice[F32], b: Slice[F32]) -> F32 {
+fun CosineDistF32Scalar(a: Slice[F32], b: Slice[F32]) -> F32 {
 	let dim = if a.Len() < b.Len() { a.Len() } else { b.Len() }
 	var dot: F64 = 0.0
 	var na: F64 = 0.0
@@ -153,6 +378,120 @@ pub fun CosineDistF32(a: Slice[F32], b: Slice[F32]) -> F32 {
 	let sim = dot / denom
 	(1.0 - sim) as F32
 }
+
+@NoGC
+fun FinalizeCosineFromF32(dot32: F32, na32: F32, nb32: F32, a: Slice[F32], b: Slice[F32]) -> F32 {
+	let dot = dot32 as F64
+	let na = na32 as F64
+	let nb = nb32 as F64
+	if !math.IsFinite(dot) || !math.IsFinite(na) || !math.IsFinite(nb) || na <= 0.0 || nb <= 0.0 {
+		return CosineDistF32Scalar(a, b)
+	}
+	let denom = math.Sqrt(na) * math.Sqrt(nb)
+	if denom <= 0.0 || !math.IsFinite(denom) { return CosineDistF32Scalar(a, b) }
+	(1.0 - dot / denom) as F32
+}
+
+/// 128-bit `core.simd.F32x4` cosine distance kernel with `F64` fallback on overflow/underflow.
+@NoGC
+fun CosineDistF32Simd4(a: Slice[F32], b: Slice[F32]) -> F32 {
+	let dim = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	if dim <= 0 { return 1.0 as F32 }
+	var accDot = simd.F32x4.Zero()
+	var accNa = simd.F32x4.Zero()
+	var accNb = simd.F32x4.Zero()
+	var i: I64 = 0
+	let limit = dim - (dim & 3)
+	for i < limit {
+		let va = simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3])
+		let vb = simd.F32x4.New(b[i], b[i + 1], b[i + 2], b[i + 3])
+		accDot = va.Fma(vb, accDot)
+		accNa = va.Fma(va, accNa)
+		accNb = vb.Fma(vb, accNb)
+		i += 4
+	}
+	var dot = accDot.Sum()
+	var na = accNa.Sum()
+	var nb = accNb.Sum()
+	for i < dim {
+		let av = a[i]
+		let bv = b[i]
+		dot += av * bv
+		na += av * av
+		nb += bv * bv
+		i += 1
+	}
+	FinalizeCosineFromF32(dot, na, nb, a, b)
+}
+
+/// 256-bit `core.simd.F32x8` cosine distance kernel with `F64` fallback on overflow/underflow.
+@NoGC
+fun CosineDistF32Simd8(a: Slice[F32], b: Slice[F32]) -> F32 {
+	let dim = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	if dim <= 0 { return 1.0 as F32 }
+	var accDot = simd.F32x8.Zero()
+	var accNa = simd.F32x8.Zero()
+	var accNb = simd.F32x8.Zero()
+	var i: I64 = 0
+	let limit8 = dim - (dim & 7)
+	let useFma = BuildTarget.ARCH == .X86_64 && cpu.Has(.Avx2) && cpu.Has(.Fma)
+	if useFma {
+		for i < limit8 {
+			let va = simd.F32x8.FromHalves(simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3]), simd.F32x4.New(a[i + 4], a[i + 5], a[i + 6], a[i + 7]))
+			let vb = simd.F32x8.FromHalves(simd.F32x4.New(b[i], b[i + 1], b[i + 2], b[i + 3]), simd.F32x4.New(b[i + 4], b[i + 5], b[i + 6], b[i + 7]))
+			accDot = va.Fma(vb, accDot)
+			accNa = va.Fma(va, accNa)
+			accNb = vb.Fma(vb, accNb)
+			i += 8
+		}
+	} else {
+		for i < limit8 {
+			let va = simd.F32x8.FromHalves(simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3]), simd.F32x4.New(a[i + 4], a[i + 5], a[i + 6], a[i + 7]))
+			let vb = simd.F32x8.FromHalves(simd.F32x4.New(b[i], b[i + 1], b[i + 2], b[i + 3]), simd.F32x4.New(b[i + 4], b[i + 5], b[i + 6], b[i + 7]))
+			accDot = accDot.Add(va.Mul(vb))
+			accNa = accNa.Add(va.Mul(va))
+			accNb = accNb.Add(vb.Mul(vb))
+			i += 8
+		}
+	}
+	var dot = accDot.Sum()
+	var na = accNa.Sum()
+	var nb = accNb.Sum()
+	if i + 4 <= dim {
+		let va = simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3])
+		let vb = simd.F32x4.New(b[i], b[i + 1], b[i + 2], b[i + 3])
+		dot += va.Dot(vb)
+		na += va.Dot(va)
+		nb += vb.Dot(vb)
+		i += 4
+	}
+	for i < dim {
+		let av = a[i]
+		let bv = b[i]
+		dot += av * bv
+		na += av * av
+		nb += bv * bv
+		i += 1
+	}
+	FinalizeCosineFromF32(dot, na, nb, a, b)
+}
+
+/// Computes cosine distance `1.0 - dot(a, b) / (||a|| * ||b||)`.
+///
+/// Returns `1.0` if either vector has zero norm (never divides by zero or produces `NaN`).
+/// Uses SIMD accumulation with automatic `F64` scalar fallback on overflow or underflow.
+@NoGC
+pub fun CosineDistF32(a: Slice[F32], b: Slice[F32]) -> F32 {
+	if UseSimdF32x8() {
+		CosineDistF32Simd8(a, b)
+	} else if UseSimdF32x4() {
+		CosineDistF32Simd4(a, b)
+	} else {
+		CosineDistF32Scalar(a, b)
+	}
+}
+
+// --- SQ8 scalar quantization kernels ---
 
 /// Asymmetric dot product between an `F32` query slice and an SQ8-encoded vector.
 ///

@@ -2,7 +2,7 @@
 
 def HnswIndex {
 	/// Greedy single-candidate descent on one layer.
-	fun GreedyLayer(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, start: I32, startDist: F32, layer: I32, dataSlice: Slice[F32], codeSlice: Slice[U8]) -> struct(I32, F32) {
+	fun GreedyLayer(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, start: I32, startDist: F32, layer: I32, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) -> struct(I32, F32) {
 		var curr = start
 		var currDist = startDist
 		var improved = true
@@ -13,7 +13,7 @@ def HnswIndex {
 			var i: I64 = 0
 			for i < deg {
 				let nb = if layer == 0 { self.l0Adj[base + i] } else { self.upperAdj[base + i] }
-				let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, codeSlice)
+				let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, f16Slice, codeSlice)
 				if d < currDist {
 					curr = nb
 					currDist = d
@@ -26,7 +26,7 @@ def HnswIndex {
 	}
 
 	/// Read-only beam search on `layer` returning a `DistMaxHeap` of up to `ef` closest candidates.
-	fun SearchLayer(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, entry: I32, entryDist: F32, ef: I64, layer: I32, dataSlice: Slice[F32], codeSlice: Slice[U8]) -> DistMaxHeap {
+	fun SearchLayer(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, entry: I32, entryDist: F32, ef: I64, layer: I32, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) -> DistMaxHeap {
 		let visCap = if ef * 8 > 512 { ef * 8 } else { 512 }
 		var vis = VisitedSet.WithCapacity(visCap)
 		_ = vis.Insert(entry)
@@ -45,7 +45,7 @@ def HnswIndex {
 			for i < deg {
 				let nb = if layer == 0 { self.l0Adj[base + i] } else { self.upperAdj[base + i] }
 				if vis.Insert(nb) {
-					let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, codeSlice)
+					let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, f16Slice, codeSlice)
 					if res.Len() < ef || d < res.PeekDist() {
 						cands.Push(d, nb)
 						res.Push(d, nb)
@@ -80,14 +80,15 @@ def HnswIndex {
 		}
 		let qSum = if self.useSq8 { SumF32(qSlice) } else { 0.0 as F32 }
 		let dataSlice = self.data.AsSlice()
+		let f16Slice = self.f16Data.AsSlice()
 		let codeSlice = self.codes.AsSlice()
 		let hasFilter = filter.Len() > 0
 
 		var curr = self.entryPoint
-		var currDist = self.DistQuerySlot(qSlice, qZero, qSum, curr as I64, dataSlice, codeSlice)
+		var currDist = self.DistQuerySlot(qSlice, qZero, qSum, curr as I64, dataSlice, f16Slice, codeSlice)
 		var lc = self.maxLevel
 		for lc > 0 {
-			let step = self.GreedyLayer(qSlice, qZero, qSum, curr, currDist, lc, dataSlice, codeSlice)
+			let step = self.GreedyLayer(qSlice, qZero, qSum, curr, currDist, lc, dataSlice, f16Slice, codeSlice)
 			curr = step.0
 			currDist = step.1
 			lc -= 1
@@ -106,7 +107,7 @@ def HnswIndex {
 			ef = self.ids.Len()
 		}
 
-		var raw = self.SearchLayer(qSlice, qZero, qSum, curr, currDist, ef, 0, dataSlice, codeSlice)
+		var raw = self.SearchLayer(qSlice, qZero, qSum, curr, currDist, ef, 0, dataSlice, f16Slice, codeSlice)
 		var out = DistMaxHeap.WithCapacity(cap)
 		for !raw.IsEmpty() {
 			let p = raw.Pop()
@@ -130,7 +131,7 @@ def HnswIndex {
 			var i: I64 = 0
 			for i < total {
 				if !self.deleted[i] && MatchesFilter(self.metas[i], filter) {
-					let d = self.DistQuerySlot(qSlice, qZero, qSum, i, dataSlice, codeSlice)
+					let d = self.DistQuerySlot(qSlice, qZero, qSum, i, dataSlice, f16Slice, codeSlice)
 					if out.Len() < cap {
 						out.Push(d, i as I32)
 					} else if d < out.PeekDist() {

@@ -1,12 +1,12 @@
 # vec-index
 
-纯 Lin 嵌入式向量检索引擎，支持精确 `FlatIndex`、扁平 Arena `HnswIndex`、SQ8 标量量化（向量字节数降为 1/4）、元数据过滤、逻辑删除（Tombstone）与带 CRC32 校验的单文件快照持久化。
+纯 Lin 嵌入式向量检索引擎，支持精确 `FlatIndex`、扁平 Arena `HnswIndex`、基于 `core.simd.{F32x4, F32x8}` 与 `core.cpu.Has(...)` 的 SIMD 距离核、原生 IEEE-754 `F16` 量化（向量字节数降为 1/2）与 SQ8 标量量化（向量字节数降为 1/4）、元数据过滤、逻辑删除（Tombstone）与带 CRC32 校验的单文件快照持久化。
 
 零外部依赖。纯 Lin 内存核心可直接编译至 native、`wasm32` 与 `js`（文件系统快照逻辑隔离在 `@file:When(BuildTarget.HAS_FS)` 的 `src/snapshot.lin` 与 `src/snapshot_codec.lin` 中）。
 
 ## 环境要求
 
-- Lin `>= 0.20.2`（`https://github.com/linlang-dev/lin`）
+- Lin `>= 0.21.0`（`https://github.com/linlang-dev/lin`）
 
 ## 安装
 
@@ -14,7 +14,7 @@
 
 ```toml
 [dependencies]
-vec_index = { pkg = "lin-community/vec-index", version = ">=0.1.0" }
+vec_index = { pkg = "lin-community/vec-index", version = ">=0.2.0" }
 ```
 
 ## 快速开始
@@ -60,8 +60,8 @@ let restored = try vec_index.HnswIndex.Load("index.lvec")
 
 - 错误类型：`VecErrorKind`（`DimMismatch`、`InvalidVector`、`DuplicateId`、`NotFound`、`Corrupt`、`LimitExceeded`、`Io`）、`VecError`
 - 配置与结果：`Metric`（`Cosine`、`L2`、`Dot`）、`VecLimits`（`maxDim = 4096`、`maxVectors = 1000000`）、`FlatOptions`、`HnswOptions`、`SearchHit`
-- 距离核（`@NoGC`、4 路展开）：`DotF32`、`DotF32At`、`L2SqF32`、`L2SqF32At`、`CosineDistF32`、`SumF32`、`NormSqF64`、`DotSq8F32At`、`L2SqSq8F32At`、`DotSq8PairAt`、`L2SqSq8PairAt`、`Sq8EncodeAppend`、`NormalizeAppend`、`Sq8Dequant`、`IsFiniteF32`、`ValidateVectorCode`
-- 索引（`FlatIndex` / `HnswIndex`）：`New(opts)`、`Insert(id, vec, meta)`、`Delete(id)`、`Search(query, k)`、`SearchFiltered(query, k, filter)`、`Len()`、`SlotCount()`、`Dim()`、`MetricKind()`、`IsSq8()`，以及在 `HAS_FS` 目标下的 `Save(path)`、`Load(path)`、`LoadWithLimits(path, limits)`
+- 距离核（`@NoGC`，`core.simd.{F32x4, F32x8}` + `core.cpu.Has(...)` 运行时分派与标量回退）：`DotF32`、`DotF32At`、`L2SqF32`、`L2SqF32At`、`CosineDistF32`、`SumF32`、`NormSqF64`、`DotSq8F32At`、`L2SqSq8F32At`、`DotSq8PairAt`、`L2SqSq8PairAt`、`Sq8EncodeAppend`、`NormalizeAppend`、`Sq8Dequant`、`F16EncodeValue`、`F16EncodeAppend`、`F16Dequant`、`DotF16F32At`、`L2SqF16F32At`、`DotF16PairAt`、`L2SqF16PairAt`、`IsFiniteF32`、`ValidateVectorCode`
+- 索引（`FlatIndex` / `HnswIndex`）：`New(opts)`、`Insert(id, vec, meta)`、`Delete(id)`、`Search(query, k)`、`SearchFiltered(query, k, filter)`、`Len()`、`SlotCount()`、`Dim()`、`MetricKind()`、`IsSq8()`、`IsF16()`，以及在 `HAS_FS` 目标下的 `Save(path)`、`Load(path)`、`LoadWithLimits(path, limits)`
 
 ## 快照格式
 
@@ -81,24 +81,24 @@ lin test --no-cache --race -v .
 lin bench . --samples 5 --time 200ms
 ```
 
-已在 `Lin 0.20.2`（`aarch64-macos`）验证：
+已在 `Lin 0.21.0`（`aarch64-macos`）验证：
 - `lin fmt --check .`：PASS
 - `lin check --deny-warnings .`：PASS
-- `lin test --no-cache -v .`：8/8 PASS（9.90s，无竞争时 6.14s；`TestHnswRecall10k128D` 在 `512 × 64D` 聚类数据集上运行——16 个聚类中心、40 次查询、`m=8`、`efConstruction=48`、`efSearch=48`——断言 F32 Recall@10 ≥ 0.95［实测 1.00］、SQ8 Recall@10 ≥ 0.90［实测 0.96］及 SQ8 字节占用精确降为 1/4；完整 `10k × 128D` 规模保留在 `src/vec_index_bench_test.lin` 基准测试中）
-- `lin test --no-cache --race -v .`：8/8 PASS（高负载下 55.26s，无竞争时 39.16s，零数据竞争；`TestConcurrentSearchRace` 采用 C19 非串行 `Channel[I64].New(4)` 令牌闸门规避 `#ISSUE-061`/`#ISSUE-069`）
+- `lin test --no-cache -v .`：13/13 PASS（3.24s；含 260+ 组 `F32x4` / `F32x8` 与标量差分测试、原生 `F16` 量化差分与 Recall 测试，以及 `512 × 64D` 聚类数据集 `TestHnswRecall10k128D`）
+- `lin test --no-cache --race -v .`：13/13 PASS（16.92s，零数据竞争；`TestConcurrentSearchRace` 采用 C19 非串行 `Channel[I64].New(4)` 令牌闸门规避 `#ISSUE-061`/`#ISSUE-069`）
 
 ## Performance Baselines
 
-基于 `Lin 0.20.2`（`aarch64-macos`）实测 `lin bench . --samples 5 --time 200ms`：
+基于 `Lin 0.21.0`（`aarch64-macos`，`core.simd.F32x4` NEON 路径，零新增 `unsafe`）实测 `lin bench . --samples 5 --time 200ms`：
 
 | Benchmark | Median | Throughput | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| `BenchDot1536` | 42.8 us | 273.7 MB/s | 0 B | 0 |
-| `BenchFlatSearch10k_128D` | 32.3 ms | - | 22 B | 0 |
-| `BenchHnswSearch10k_128D` | 1.7 ms | - | 9.7 KB | 36 |
-| `BenchHnswInsert1k_128D` | 7.22 s | - | 1.5 MB | 1204 |
+| `BenchDot1536` | 5.6 us | 2.05 GB/s | 0 B | 0 |
+| `BenchFlatSearch10k_128D` | 6.3 ms | - | 2.2 KB | 21 |
+| `BenchHnswSearch10k_128D` | 561.7 us | - | 9.5 KB | 35 |
+| `BenchHnswInsert1k_128D` | 2.90 s | - | 1.5 MB | 1205 |
 
-说明：为保证跨平台可移植与零裸指针 `unsafe`，距离核使用纯安全 `Slice` 索引；受 `Lin 0.20.2` 逐元素边界检查代码生成影响，数值绝对耗时高于手工 SIMD C/C++ 实现。`HnswIndex.Insert` 通过 `HnswScratch`（epoch 访问表与堆复用）大幅降低插入分配，`Search`/`SearchFiltered` 保持严格只读以保证并发无数据竞争。
+说明：距离核采用安全 `core.simd.F32x4`/`F32x8` 构造（`F32x4.New` / `F32x8.FromHalves`）与运行时 `core.cpu.Has(...)` 分派，`src/distance.lin` 与 `src/distance_f16.lin` 保持零 `unsafe`。`HnswIndex.Insert` 通过 `HnswScratch`（epoch 访问表与堆复用）大幅降低插入分配，`Search`/`SearchFiltered` 保持严格只读以保证并发无数据竞争。
 
 ## Known Limitations
 

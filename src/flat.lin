@@ -1,10 +1,11 @@
 //! Exact brute-force vector index (`FlatIndex`) with optional SQ8 quantization.
 
-/// Exact brute-force nearest-neighbor index supporting F32 and SQ8 storage.
+/// Exact brute-force nearest-neighbor index supporting F32, F16, and SQ8 storage.
 pub struct FlatIndex {
 	dim: I64
 	metric: Metric
 	useSq8: Bool
+	useF16: Bool
 	limits: VecLimits
 	ids: List[I64]
 	deleted: List[Bool]
@@ -13,6 +14,7 @@ pub struct FlatIndex {
 	idToSlot: Map[I64, I32]
 	liveCount: I64
 	data: List[F32]
+	f16Data: List[F16]
 	codes: List[U8]
 	sq8Min: List[F32]
 	sq8Scale: List[F32]
@@ -22,10 +24,14 @@ def FlatIndex {
 	/// Creates an empty `FlatIndex` validated against `opts.limits`.
 	pub fun New(opts: FlatOptions) -> FlatIndex ! VecError {
 		try ValidateDimAndLimits(opts.dim, opts.limits)
+		if opts.useSq8 && opts.useF16 {
+			return .Err(VecError.New(.InvalidVector, "cannot enable both useSq8 and useF16"))
+		}
 		.Ok(FlatIndex{
 			dim: opts.dim
 			metric: opts.metric
 			useSq8: opts.useSq8
+			useF16: opts.useF16
 			limits: opts.limits
 			ids: []
 			deleted: []
@@ -34,6 +40,7 @@ def FlatIndex {
 			idToSlot: Map.New()
 			liveCount: 0
 			data: []
+			f16Data: []
 			codes: []
 			sq8Min: []
 			sq8Scale: []
@@ -63,6 +70,11 @@ def FlatIndex {
 	/// Returns true if SQ8 scalar quantization is enabled.
 	pub fun IsSq8(self) -> Bool {
 		self.useSq8
+	}
+
+	/// Returns true if native IEEE-754 `F16` quantization is enabled.
+	pub fun IsF16(self) -> Bool {
+		self.useF16
 	}
 
 	/// Inserts a vector with `id` and metadata into the index.
@@ -97,6 +109,8 @@ def FlatIndex {
 			let pair = Sq8EncodeAppend(srcToStore, self.codes, self.dim)
 			self.sq8Min.Push(pair.0)
 			self.sq8Scale.Push(pair.1)
+		} else if self.useF16 {
+			F16EncodeAppend(srcToStore, self.f16Data, self.dim)
 		} else {
 			self.data.Reserve(self.dim)
 			var i: I64 = 0
@@ -129,23 +143,37 @@ def FlatIndex {
 	}
 
 	/// Computes exact distance from normalized/raw `qSlice` to `slot`.
-	fun DistSlot(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, slot: I64, dataSlice: Slice[F32], codeSlice: Slice[U8]) -> F32 {
+	fun DistSlot(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, slot: I64, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) -> F32 {
 		let base = slot * self.dim
 		match self.metric {
 			.Cosine => {
 				if qZero || self.isZero[slot] { return 1.0 as F32 }
-				let dot = if self.useSq8 { DotSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot], qSum) } else { DotF32At(qSlice, 0, dataSlice, base, self.dim) }
+				let dot = if self.useSq8 {
+					DotSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot], qSum)
+				} else if self.useF16 {
+					DotF16F32At(qSlice, f16Slice, base, self.dim)
+				} else {
+					DotF32At(qSlice, 0, dataSlice, base, self.dim)
+				}
 				1.0 as F32 - dot
 			}
 			.L2 => {
 				if self.useSq8 {
 					L2SqSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot])
+				} else if self.useF16 {
+					L2SqF16F32At(qSlice, f16Slice, base, self.dim)
 				} else {
 					L2SqF32At(qSlice, 0, dataSlice, base, self.dim)
 				}
 			}
 			.Dot => {
-				let dot = if self.useSq8 { DotSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot], qSum) } else { DotF32At(qSlice, 0, dataSlice, base, self.dim) }
+				let dot = if self.useSq8 {
+					DotSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot], qSum)
+				} else if self.useF16 {
+					DotF16F32At(qSlice, f16Slice, base, self.dim)
+				} else {
+					DotF32At(qSlice, 0, dataSlice, base, self.dim)
+				}
 				0.0 as F32 - dot
 			}
 		}
@@ -171,6 +199,7 @@ def FlatIndex {
 		}
 		let qSum = if self.useSq8 { SumF32(qSlice) } else { 0.0 as F32 }
 		let dataSlice = self.data.AsSlice()
+		let f16Slice = self.f16Data.AsSlice()
 		let codeSlice = self.codes.AsSlice()
 		let hasFilter = filter.Len() > 0
 		var heap = DistMaxHeap.WithCapacity(cap)
@@ -179,7 +208,7 @@ def FlatIndex {
 		for i < n {
 			if !self.deleted[i] {
 				if !hasFilter || MatchesFilter(self.metas[i], filter) {
-					let d = self.DistSlot(qSlice, qZero, qSum, i, dataSlice, codeSlice)
+					let d = self.DistSlot(qSlice, qZero, qSum, i, dataSlice, f16Slice, codeSlice)
 					if heap.Len() < cap {
 						heap.Push(d, i as I32)
 					} else if d < heap.PeekDist() {

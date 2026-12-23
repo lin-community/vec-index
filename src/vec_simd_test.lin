@@ -1,0 +1,316 @@
+//! Differential tests comparing `core.simd.{F32x4, F32x8}` kernels against naive scalar
+//! references across unaligned dimensions, non-zero offsets, and extreme magnitudes (260+ cases),
+//! plus native IEEE-754 `F16` quantization and index recall tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun AbsF32(x: F32) -> F32 {
+	if x < 0.0 as F32 {
+		0.0 as F32 - x
+	} else {
+		x
+	}
+}
+
+fun NaiveDotRef(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F64 {
+	var sum: F64 = 0.0
+	var i: I64 = 0
+	for i < dim {
+		sum += a[aOff + i] as F64 * b[bOff + i] as F64
+		i += 1
+	}
+	sum
+}
+
+fun NaiveDotL1Ref(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F64 {
+	var l1: F64 = 0.0
+	var i: I64 = 0
+	for i < dim {
+		let p = a[aOff + i] as F64 * b[bOff + i] as F64
+		l1 += if p < 0.0 { 0.0 - p } else { p }
+		i += 1
+	}
+	l1
+}
+
+fun NaiveL2SqRef(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F64 {
+	var sum: F64 = 0.0
+	var i: I64 = 0
+	for i < dim {
+		let d = a[aOff + i] as F64 - b[bOff + i] as F64
+		sum += d * d
+		i += 1
+	}
+	sum
+}
+
+fun NaiveSumRef(a: Slice[F32]) -> F64 {
+	var sum: F64 = 0.0
+	var i: I64 = 0
+	let n = a.Len()
+	for i < n {
+		sum += a[i] as F64
+		i += 1
+	}
+	sum
+}
+
+fun NaiveSumL1Ref(a: Slice[F32]) -> F64 {
+	var l1: F64 = 0.0
+	var i: I64 = 0
+	let n = a.Len()
+	for i < n {
+		let v = a[i] as F64
+		l1 += if v < 0.0 { 0.0 - v } else { v }
+		i += 1
+	}
+	l1
+}
+
+fun DiffDims() -> List[I64] {
+	[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 23, 24, 31, 32, 33, 47, 63, 64, 65, 96, 127, 128, 129, 192, 255, 256, 384, 512, 768, 1024, 1536]
+}
+
+fun CheckCloseF32(t: ^testing.Test, got: F32, want: F64, scale: F64, relTol: F64, absTol: F64) {
+	t.Assert(IsFiniteF32(got))
+	let diff = math.Abs(got as F64 - want)
+	let tol = absTol + relTol * scale
+	t.Assert(diff <= tol, "got=" + got.ToString() + " want=" + want.ToString() + " diff=" + diff.ToString() + " tol=" + tol.ToString())
+}
+
+@Test
+fun TestSimdDifferentialDot(t: ^testing.Test) {
+	let dims = DiffDims()
+	var rng: U64 = 10001u64
+	let offsetsA: Array[I64, 2] = [0, 3]
+	let offsetsB: Array[I64, 2] = [0, 5]
+	var cases: I64 = 0
+	for dim in dims {
+		var oi: I64 = 0
+		for oi < 2 {
+			let aOff = offsetsA[oi]
+			let bOff = offsetsB[oi]
+			let a = MakeRandVec(var rng, dim + aOff + 7)
+			let b = MakeRandVec(var rng, dim + bOff + 7)
+			let sa = a.AsSlice()
+			let sb = b.AsSlice()
+			let want = NaiveDotRef(sa, aOff, sb, bOff, dim)
+			let l1 = NaiveDotL1Ref(sa, aOff, sb, bOff, dim)
+			let gDisp = DotF32At(sa, aOff, sb, bOff, dim)
+			let g4 = DotF32AtSimd4(sa, aOff, sb, bOff, dim)
+			let g8 = DotF32AtSimd8(sa, aOff, sb, bOff, dim)
+			let gSc = DotF32AtScalar(sa, aOff, sb, bOff, dim)
+			CheckCloseF32(t, gDisp, want, l1, 1e-5, 1e-5)
+			CheckCloseF32(t, g4, want, l1, 1e-5, 1e-5)
+			CheckCloseF32(t, g8, want, l1, 1e-5, 1e-5)
+			CheckCloseF32(t, gSc, want, l1, 1e-5, 1e-5)
+			cases += 1
+			oi += 1
+		}
+	}
+	t.Assert(cases == 72)
+}
+
+@Test
+fun TestSimdDifferentialL2Sq(t: ^testing.Test) {
+	let dims = DiffDims()
+	var rng: U64 = 20002u64
+	let offsetsA: Array[I64, 2] = [0, 1]
+	let offsetsB: Array[I64, 2] = [0, 7]
+	var cases: I64 = 0
+	for dim in dims {
+		var oi: I64 = 0
+		for oi < 2 {
+			let aOff = offsetsA[oi]
+			let bOff = offsetsB[oi]
+			let a = MakeRandVec(var rng, dim + aOff + 9)
+			let b = MakeRandVec(var rng, dim + bOff + 9)
+			let sa = a.AsSlice()
+			let sb = b.AsSlice()
+			let want = NaiveL2SqRef(sa, aOff, sb, bOff, dim)
+			let gDisp = L2SqF32At(sa, aOff, sb, bOff, dim)
+			let g4 = L2SqF32AtSimd4(sa, aOff, sb, bOff, dim)
+			let g8 = L2SqF32AtSimd8(sa, aOff, sb, bOff, dim)
+			let gSc = L2SqF32AtScalar(sa, aOff, sb, bOff, dim)
+			CheckCloseF32(t, gDisp, want, want, 1e-5, 1e-5)
+			CheckCloseF32(t, g4, want, want, 1e-5, 1e-5)
+			CheckCloseF32(t, g8, want, want, 1e-5, 1e-5)
+			CheckCloseF32(t, gSc, want, want, 1e-5, 1e-5)
+			cases += 1
+			oi += 1
+		}
+	}
+	t.Assert(cases == 72)
+}
+
+@Test
+fun TestSimdDifferentialCosine(t: ^testing.Test) {
+	let dims = DiffDims()
+	var rng: U64 = 30003u64
+	var cases: I64 = 0
+	for dim in dims {
+		let a = MakeRandVec(var rng, dim)
+		let b = MakeRandVec(var rng, dim)
+		let sa = a.AsSlice()
+		let sb = b.AsSlice()
+		let want = CosineDistF32Scalar(sa, sb) as F64
+		let gDisp = CosineDistF32(sa, sb)
+		let g4 = CosineDistF32Simd4(sa, sb)
+		let g8 = CosineDistF32Simd8(sa, sb)
+		CheckCloseF32(t, gDisp, want, 2.0, 1e-5, 1e-5)
+		CheckCloseF32(t, g4, want, 2.0, 1e-5, 1e-5)
+		CheckCloseF32(t, g8, want, 2.0, 1e-5, 1e-5)
+		cases += 1
+	}
+
+	// Edge cases: zero, collinear, anti-parallel, orthogonal, overflow (1e20), underflow (1e-25)
+	let z: Array[F32, 16] = Array.Zero()
+	let sz = z.AsSlice()
+	let unit1 = MakeRandVec(var rng, 17)
+	let su1 = unit1.AsSlice()
+	let neg1 = List[F32].WithCapacity(17)
+	let big = List[F32].WithCapacity(17)
+	let tiny = List[F32].WithCapacity(17)
+	var i: I64 = 0
+	for i < 17 {
+		neg1.Push(0.0 as F32 - su1[i])
+		big.Push(su1[i] * 1.0e20f32)
+		tiny.Push(su1[i] * 1.0e-25f32)
+		i += 1
+	}
+	t.Assert(ApproxEqF32(CosineDistF32(sz, sz), 1.0 as F32, 1e-6 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32Simd4(sz, su1[0..16]), 1.0 as F32, 1e-6 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32Simd8(sz, su1[0..16]), 1.0 as F32, 1e-6 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32(su1, su1), 0.0 as F32, 1e-5 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32Simd4(su1, su1), 0.0 as F32, 1e-5 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32Simd8(su1, su1), 0.0 as F32, 1e-5 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32(su1, neg1.AsSlice()), 2.0 as F32, 1e-5 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32Simd4(su1, neg1.AsSlice()), 2.0 as F32, 1e-5 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32Simd8(su1, neg1.AsSlice()), 2.0 as F32, 1e-5 as F32))
+	// Overflow and underflow must fall back to F64 scalar cleanly (never NaN/Inf).
+	t.Assert(ApproxEqF32(CosineDistF32(big.AsSlice(), big.AsSlice()), 0.0 as F32, 1e-5 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32(big.AsSlice(), neg1.AsSlice()), 2.0 as F32, 1e-5 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32(tiny.AsSlice(), tiny.AsSlice()), 0.0 as F32, 1e-5 as F32))
+	cases += 12
+	t.Assert(cases == 48)
+}
+
+@Test
+fun TestSimdDifferentialSum(t: ^testing.Test) {
+	let dims = DiffDims()
+	var rng: U64 = 40004u64
+	var cases: I64 = 0
+	for dim in dims {
+		let a = MakeRandVec(var rng, dim)
+		let sa = a.AsSlice()
+		let want = NaiveSumRef(sa)
+		let l1 = NaiveSumL1Ref(sa)
+		let gDisp = SumF32(sa)
+		let g4 = SumF32Simd4(sa)
+		let g8 = SumF32Simd8(sa)
+		let gSc = SumF32Scalar(sa)
+		CheckCloseF32(t, gDisp, want, l1, 1e-5, 1e-5)
+		CheckCloseF32(t, g4, want, l1, 1e-5, 1e-5)
+		CheckCloseF32(t, g8, want, l1, 1e-5, 1e-5)
+		CheckCloseF32(t, gSc, want, l1, 1e-5, 1e-5)
+		cases += 1
+	}
+	t.Assert(cases == 36)
+}
+
+@Test
+fun TestF16KernelsDifferentialAndIndex(t: ^testing.Test) {
+	// Clamping finite overflow keeps F16 finite.
+	t.Equal(F16EncodeValue(1.0e6f32).ToBits(), F16.MAX.ToBits())
+	t.Equal(F16EncodeValue(-1.0e6f32).ToBits(), F16.MIN.ToBits())
+	t.Assert(IsFiniteF32(F16Dequant(F16EncodeValue(1.0e6f32))))
+	t.Assert(IsFiniteF32(F16Dequant(F16EncodeValue(-1.0e6f32))))
+
+	// Differential check of F16 kernels vs scalar F16 references across all 36 dims.
+	let dims = DiffDims()
+	var rng: U64 = 50005u64
+	for dim in dims {
+		let a = MakeRandVec(var rng, dim)
+		let b = MakeRandVec(var rng, dim)
+		let ha: List[F16] = []
+		F16EncodeAppend(a.AsSlice(), ha, dim)
+		F16EncodeAppend(b.AsSlice(), ha, dim)
+		let hs = ha.AsSlice()
+		let qb = b.AsSlice()
+		let dotWant = DotF16F32AtScalar(qb, hs, 0, dim) as F64
+		let l2Want = L2SqF16F32AtScalar(qb, hs, 0, dim) as F64
+		let dotGot = DotF16F32At(qb, hs, 0, dim)
+		let l2Got = L2SqF16F32At(qb, hs, 0, dim)
+		CheckCloseF32(t, dotGot, dotWant, math.Abs(dotWant) + dim as F64, 1e-5, 1e-5)
+		CheckCloseF32(t, l2Got, l2Want, l2Want + dim as F64, 1e-5, 1e-5)
+
+		// Compare F16 symmetric pair kernels against F32 reference within binary16 precision.
+		let pDot = DotF16PairAt(hs, 0, dim, dim)
+		let pL2 = L2SqF16PairAt(hs, 0, dim, dim)
+		let f32Dot = DotF32(a.AsSlice(), b.AsSlice())
+		let f32L2 = L2SqF32(a.AsSlice(), b.AsSlice())
+		t.Assert(AbsF32(pDot - f32Dot) <= 0.05 as F32 + 0.01 as F32 * AbsF32(f32Dot))
+		t.Assert(AbsF32(pL2 - f32L2) <= 0.05 as F32 + 0.01 as F32 * AbsF32(f32L2))
+	}
+
+	// Conflicting quantization flags rejected.
+	let eFlat = t.AssertErr(FlatIndex.New(FlatOptions{ dim: 8; useSq8: true; useF16: true }))
+	t.Assert(eFlat.kind == .InvalidVector)
+	let eHnsw = t.AssertErr(HnswIndex.New(HnswOptions{ dim: 8; useSq8: true; useF16: true }))
+	t.Assert(eHnsw.kind == .InvalidVector)
+
+	// End-to-end F16 recall and exact 2x payload reduction vs F32.
+	let n: I64 = 256
+	let dim: I64 = 64
+	let numCenters: I64 = 16
+	let centers = MakeRandVec(var rng, numCenters * dim)
+	var flatF32 = t.AssertOk(FlatIndex.New(FlatOptions{ dim: dim; metric: .Cosine }))
+	var flatF16 = t.AssertOk(FlatIndex.New(FlatOptions{ dim: dim; metric: .Cosine; useF16: true }))
+	var hnswF16 = t.AssertOk(HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .Cosine
+		m: 8
+		efConstruction: 48
+		efSearch: 48
+		useF16: true
+		seed: 42u64
+	}))
+	t.Assert(flatF16.IsF16())
+	t.Assert(hnswF16.IsF16())
+	t.Assert(!flatF16.IsSq8())
+	var i: I64 = 0
+	for i < n {
+		let v = MakeClusteredVec(var rng, centers, numCenters, dim, i, 0.25 as F32)
+		let vs = v.AsSlice()
+		let m = EmptyMeta()
+		t.AssertOk(flatF32.Insert(i, vs, m))
+		t.AssertOk(flatF16.Insert(i, vs, m))
+		t.AssertOk(hnswF16.Insert(i, vs, m))
+		i += 1
+	}
+	t.Equal(flatF16.f16Data.Len() * 2, flatF32.data.Len() * 4 / 2)
+	t.Equal(hnswF16.f16Data.Len() * 2, n * dim * 2)
+
+	var overlapFlat: I64 = 0
+	var overlapHnsw: I64 = 0
+	var qi: I64 = 0
+	let numQ: I64 = 30
+	for qi < numQ {
+		let q = MakeClusteredVec(var rng, centers, numCenters, dim, qi * 5, 0.25 as F32)
+		let qs = q.AsSlice()
+		let truth = t.AssertOk(flatF32.Search(qs, 10))
+		let gotFlat = t.AssertOk(flatF16.Search(qs, 10))
+		let gotHnsw = t.AssertOk(hnswF16.Search(qs, 10))
+		overlapFlat += CountOverlap(truth, gotFlat)
+		overlapHnsw += CountOverlap(truth, gotHnsw)
+		qi += 1
+	}
+	let recallFlat = overlapFlat as F64 / (numQ * 10) as F64
+	let recallHnsw = overlapHnsw as F64 / (numQ * 10) as F64
+	t.Log("F16 Recall@10: Flat-F16=" + recallFlat.ToString() + ", HNSW-F16=" + recallHnsw.ToString())
+	t.Assert(recallFlat >= 0.99)
+	t.Assert(recallHnsw >= 0.95)
+}
