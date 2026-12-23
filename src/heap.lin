@@ -1,0 +1,353 @@
+//! Flat-array binary heaps, open-addressing visited set, and deterministic PRNG.
+
+/// Parallel-array binary min-heap keyed by `F32` distance (smallest on top).
+struct DistMinHeap {
+	dists: List[F32]
+	ids: List[I32]
+}
+
+def DistMinHeap {
+	fun WithCapacity(cap: I64) -> DistMinHeap {
+		DistMinHeap{ dists: List[F32].WithCapacity(cap); ids: List[I32].WithCapacity(cap) }
+	}
+
+	fun Clear(var self) {
+		self.dists.Clear()
+		self.ids.Clear()
+	}
+
+	fun Len(self) -> I64 {
+		self.dists.Len()
+	}
+
+	fun IsEmpty(self) -> Bool {
+		self.dists.Len() == 0
+	}
+
+	fun PeekDist(self) -> F32 {
+		self.dists[0]
+	}
+
+	fun Push(var self, dist: F32, id: I32) {
+		var i = self.dists.Len()
+		self.dists.Push(dist)
+		self.ids.Push(id)
+		for i > 0 {
+			let p = i - 1 >> 1
+			if self.dists[p] <= dist { break }
+			self.dists[i] = self.dists[p]
+			self.ids[i] = self.ids[p]
+			i = p
+		}
+		self.dists[i] = dist
+		self.ids[i] = id
+	}
+
+	fun Pop(var self) -> struct(F32, I32) {
+		let topDist = self.dists[0]
+		let topId = self.ids[0]
+		let lastIdx = self.dists.Len() - 1
+		let lastDist = self.dists[lastIdx]
+		let lastId = self.ids[lastIdx]
+		_ = self.dists.Pop()
+		_ = self.ids.Pop()
+		if lastIdx > 0 {
+			var i: I64 = 0
+			for true {
+				let l = i * 2 + 1
+				if l >= lastIdx { break }
+				var smallest = l
+				let r = l + 1
+				if r < lastIdx && self.dists[r] < self.dists[l] {
+					smallest = r
+				}
+				if lastDist <= self.dists[smallest] { break }
+				self.dists[i] = self.dists[smallest]
+				self.ids[i] = self.ids[smallest]
+				i = smallest
+			}
+			self.dists[i] = lastDist
+			self.ids[i] = lastId
+		}
+		.(topDist, topId)
+	}
+}
+
+/// Parallel-array binary max-heap keyed by `F32` distance (largest on top).
+struct DistMaxHeap {
+	dists: List[F32]
+	ids: List[I32]
+}
+
+def DistMaxHeap {
+	fun WithCapacity(cap: I64) -> DistMaxHeap {
+		DistMaxHeap{ dists: List[F32].WithCapacity(cap); ids: List[I32].WithCapacity(cap) }
+	}
+
+	fun Clear(var self) {
+		self.dists.Clear()
+		self.ids.Clear()
+	}
+
+	fun Len(self) -> I64 {
+		self.dists.Len()
+	}
+
+	fun IsEmpty(self) -> Bool {
+		self.dists.Len() == 0
+	}
+
+	fun PeekDist(self) -> F32 {
+		self.dists[0]
+	}
+
+	fun Push(var self, dist: F32, id: I32) {
+		var i = self.dists.Len()
+		self.dists.Push(dist)
+		self.ids.Push(id)
+		for i > 0 {
+			let p = i - 1 >> 1
+			if self.dists[p] >= dist { break }
+			self.dists[i] = self.dists[p]
+			self.ids[i] = self.ids[p]
+			i = p
+		}
+		self.dists[i] = dist
+		self.ids[i] = id
+	}
+
+	fun Pop(var self) -> struct(F32, I32) {
+		let topDist = self.dists[0]
+		let topId = self.ids[0]
+		let lastIdx = self.dists.Len() - 1
+		let lastDist = self.dists[lastIdx]
+		let lastId = self.ids[lastIdx]
+		_ = self.dists.Pop()
+		_ = self.ids.Pop()
+		if lastIdx > 0 {
+			var i: I64 = 0
+			for true {
+				let l = i * 2 + 1
+				if l >= lastIdx { break }
+				var largest = l
+				let r = l + 1
+				if r < lastIdx && self.dists[r] > self.dists[l] {
+					largest = r
+				}
+				if lastDist >= self.dists[largest] { break }
+				self.dists[i] = self.dists[largest]
+				self.ids[i] = self.ids[largest]
+				i = largest
+			}
+			self.dists[i] = lastDist
+			self.ids[i] = lastId
+		}
+		.(topDist, topId)
+	}
+}
+
+/// Thread-safe local open-addressing visited set for `I32` node IDs (`>= 0`).
+struct VisitedSet {
+	slots: List[I32]
+	count: I64
+	mask: I64
+}
+
+fun HashNodeId(id: I32) -> I64 {
+	let u = id as I64 as U64
+	(u * 2654435761u64 >> 4u64) as I64
+}
+
+def VisitedSet {
+	fun WithCapacity(expected: I64) -> VisitedSet {
+		var cap: I64 = 64
+		let target = expected * 2
+		for cap < target {
+			cap = cap << 1
+		}
+		let slots = List[I32].WithCapacity(cap)
+		var i: I64 = 0
+		for i < cap {
+			slots.Push(-1)
+			i += 1
+		}
+		VisitedSet{ slots: slots; count: 0; mask: cap - 1 }
+	}
+
+	fun Grow(var self) {
+		let newCap = self.slots.Len() * 2
+		let newMask = newCap - 1
+		let next = List[I32].WithCapacity(newCap)
+		var i: I64 = 0
+		for i < newCap {
+			next.Push(-1)
+			i += 1
+		}
+		let oldLen = self.slots.Len()
+		i = 0
+		for i < oldLen {
+			let v = self.slots[i]
+			if v >= 0 {
+				var idx = HashNodeId(v) & newMask
+				for next[idx] >= 0 {
+					idx = idx + 1 & newMask
+				}
+				next[idx] = v
+			}
+			i += 1
+		}
+		self.slots = next
+		self.mask = newMask
+	}
+
+	/// Marks `id` as visited. Returns `true` if `id` was newly inserted, `false` if already present.
+	fun Insert(var self, id: I32) -> Bool {
+		if (self.count + 1) * 2 > self.slots.Len() {
+			self.Grow()
+		}
+		let m = self.mask
+		var idx = HashNodeId(id) & m
+		for true {
+			let cur = self.slots[idx]
+			if cur == id { return false }
+			if cur < 0 {
+				self.slots[idx] = id
+				self.count += 1
+				return true
+			}
+			idx = idx + 1 & m
+		}
+		false
+	}
+}
+
+/// Deterministic SplitMix64 PRNG step returning the next pseudo-random `U64`.
+fun SplitMix64Next(var state: U64) -> U64 {
+	state += 0x9e3779b97f4a7c15u64
+	var z = state
+	z = (z ^ z >> 30u64) * 0xbf58476d1ce4e5b9u64
+	z = (z ^ z >> 27u64) * 0x94d049bb133111ebu64
+	z ^ z >> 31u64
+}
+
+/// Sorts parallel `(dists, ids)` arrays ascending by distance (deterministic tie-break by id).
+fun SortPairsAsc(dists: List[F32], ids: List[I32]) {
+	let n = dists.Len()
+	var i: I64 = 1
+	for i < n {
+		let d = dists[i]
+		let id = ids[i]
+		var j = i - 1
+		for j >= 0 && (dists[j] > d || dists[j] == d && ids[j] > id) {
+			dists[j + 1] = dists[j]
+			ids[j + 1] = ids[j]
+			j -= 1
+		}
+		dists[j + 1] = d
+		ids[j + 1] = id
+		i += 1
+	}
+}
+
+/// O(1)-clear epoch visited tracker used exclusively by mutable `HnswIndex.Insert`.
+struct EpochVisited {
+	marks: List[I32]
+	epoch: I32
+}
+
+def EpochVisited {
+	fun New() -> EpochVisited {
+		EpochVisited{ marks: []; epoch: 0 }
+	}
+
+	fun Prepare(var self, nodeCount: I64) {
+		if self.marks.Len() < nodeCount {
+			self.marks.Reserve(nodeCount - self.marks.Len())
+			for self.marks.Len() < nodeCount {
+				self.marks.Push(0)
+			}
+		}
+		self.epoch += 1
+		if self.epoch <= 0 {
+			self.epoch = 1
+			var i: I64 = 0
+			let n = self.marks.Len()
+			for i < n {
+				self.marks[i] = 0
+				i += 1
+			}
+		}
+	}
+
+	/// Marks `id` as visited. Returns `true` if newly visited in the current epoch.
+	fun Insert(var self, id: I32) -> Bool {
+		let idx = id as I64
+		if self.marks[idx] == self.epoch { return false }
+		self.marks[idx] = self.epoch
+		true
+	}
+}
+
+/// Reusable scratch buffers for mutable `HnswIndex.Insert` (never touched by read-only `Search`).
+struct HnswScratch {
+	vis: EpochVisited
+	cands: DistMinHeap
+	res: DistMaxHeap
+	normBuf: List[F32]
+	candDists: List[F32]
+	candIds: List[I32]
+	selected: List[I32]
+	selectedDists: List[F32]
+	discarded: List[I32]
+	discardedDists: List[F32]
+	nbDists: List[F32]
+	nbIds: List[I32]
+}
+
+def HnswScratch {
+	fun New() -> HnswScratch {
+		HnswScratch{
+			vis: EpochVisited.New()
+			cands: DistMinHeap.WithCapacity(128)
+			res: DistMaxHeap.WithCapacity(128)
+			normBuf: []
+			candDists: []
+			candIds: []
+			selected: []
+			selectedDists: []
+			discarded: []
+			discardedDists: []
+			nbDists: []
+			nbIds: []
+		}
+	}
+}
+
+/// Drains a `DistMaxHeap` into ascending `SearchHit` results (best-first).
+fun DrainHeapToHits(var heap: DistMaxHeap, slotIds: List[I64], metas: List[Map[String, String]]) -> List[SearchHit] {
+	let n = heap.Len()
+	if n == 0 { return [] }
+	let outDists = List[F32].WithCapacity(n)
+	let outSlots = List[I32].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		outDists.Push(0.0 as F32)
+		outSlots.Push(0)
+		i += 1
+	}
+	i = n - 1
+	for i >= 0 {
+		let pair = heap.Pop()
+		outDists[i] = pair.0
+		outSlots[i] = pair.1
+		i -= 1
+	}
+	let hits = List[SearchHit].WithCapacity(n)
+	i = 0
+	for i < n {
+		let slot = outSlots[i] as I64
+		hits.Push(SearchHit{ id: slotIds[slot]; score: outDists[i]; meta: CloneMeta(metas[slot]) })
+		i += 1
+	}
+	hits
+}

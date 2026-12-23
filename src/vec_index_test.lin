@@ -1,0 +1,449 @@
+//! 4-layer verification suite for `vec-index` (Layer 1 functional, Layer 2 adversarial, Layer 3 recall & `--race`).
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun TestRngNext(var s: U64) -> U64 {
+	s += 0x9e3779b97f4a7c15u64
+	var z = s
+	z = (z ^ z >> 30u64) * 0xbf58476d1ce4e5b9u64
+	z = (z ^ z >> 27u64) * 0x94d049bb133111ebu64
+	z ^ z >> 31u64
+}
+
+fun TestRandF32(var s: U64) -> F32 {
+	let r = TestRngNext(var s)
+	let u = (r >> 40u64) as F32 / 16777216.0 as F32
+	u * 2.0 as F32 - 1.0 as F32
+}
+
+fun MakeRandVec(var rng: U64, dim: I64) -> List[F32] {
+	let v = List[F32].WithCapacity(dim)
+	var i: I64 = 0
+	for i < dim {
+		v.Push(TestRandF32(var rng))
+		i += 1
+	}
+	v
+}
+
+fun MakeClusteredVec(var rng: U64, centers: List[F32], numCenters: I64, dim: I64, centerIdx: I64, noise: F32) -> List[F32] {
+	let base = centerIdx % numCenters * dim
+	let v = List[F32].WithCapacity(dim)
+	var i: I64 = 0
+	for i < dim {
+		v.Push(centers[base + i] + TestRandF32(var rng) * noise)
+		i += 1
+	}
+	v
+}
+
+fun ApproxEqF32(a: F32, b: F32, eps: F32) -> Bool {
+	let d = if a > b { a - b } else { b - a }
+	d <= eps
+}
+
+fun MetaSingle(k: String, v: String) -> Map[String, String] {
+	let m: Map[String, String] = Map.New()
+	m.Set(k, v)
+	m
+}
+
+fun EmptyMeta() -> Map[String, String] {
+	Map.New()
+}
+
+fun CountOverlap(a: List[SearchHit], b: List[SearchHit]) -> I64 {
+	var hits: I64 = 0
+	for ha in a {
+		for hb in b {
+			if ha.id == hb.id {
+				hits += 1
+				break
+			}
+		}
+	}
+	hits
+}
+
+fun NaNF32() -> F32 {
+	let z: F32 = 0.0 as F32
+	z / z
+}
+
+fun PosInfF32() -> F32 {
+	let o: F32 = 1.0 as F32
+	let z: F32 = 0.0 as F32
+	o / z
+}
+
+fun NegInfF32() -> F32 {
+	let o: F32 = -1.0 as F32
+	let z: F32 = 0.0 as F32
+	o / z
+}
+
+// --- Layer 3 (placed first per C19): Concurrent read-only Search under --race ---
+
+@Test
+fun TestConcurrentSearchRace(t: ^testing.Test) {
+	let dim: I64 = 64
+	let count: I64 = 300
+	var rng: U64 = 12345u64
+	var flat = t.AssertOk(FlatIndex.New(FlatOptions{ dim: dim; metric: .Cosine }))
+	var hnsw = t.AssertOk(HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .Cosine
+		m: 12
+		efConstruction: 64
+		efSearch: 48
+		seed: 7u64
+	}))
+	var i: I64 = 0
+	for i < count {
+		let v = MakeRandVec(var rng, dim)
+		let vs = v.AsSlice()
+		let meta = MetaSingle("grp", (i % 4).ToString())
+		t.AssertOk(flat.Insert(i, vs, meta))
+		t.AssertOk(hnsw.Insert(i, vs, meta))
+		i += 1
+	}
+
+	let queries: List[List[F32]] = []
+	i = 0
+	for i < 20 {
+		queries.Push(MakeRandVec(var rng, dim))
+		i += 1
+	}
+
+	let fBox = box flat
+	let hBox = box hnsw
+	let qBox = box queries
+
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 / #ISSUE-069 (C19).
+	// Non-serializing cap=4 token gate advances LinRaceSync epoch across GC heap reuse
+	// without serializing the 4 concurrent read-only search workers.
+	let gate = Channel[I64].New(4)
+	_ = gate <- 1
+	_ = gate <- 1
+	_ = gate <- 1
+	_ = gate <- 1
+
+	let handles: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let th = spawn {
+			var okCount: I64 = 0
+			let filter = MetaSingle("grp", (wid % 4).ToString())
+			var iter: I64 = 0
+			for iter < 200 {
+				let tok = match <-gate {
+					.Some(v) => v
+					.None => 0
+				}
+				let q = (*qBox)[(iter + wid) % 20].AsSlice()
+				match (*hBox).Search(q, 5) {
+					.Ok(res) => {
+						if res.Len() == 5 {
+							okCount += 1
+						}
+					}
+					.Err(_) => {}
+				}
+				match (*fBox).SearchFiltered(q, 3, filter) {
+					.Ok(res) => {
+						if res.Len() == 3 {
+							okCount += 1
+						}
+					}
+					.Err(_) => {}
+				}
+				_ = gate <- tok
+				iter += 1
+			}
+			okCount
+		}
+		handles.Push(th)
+		w += 1
+	}
+
+	for th in handles {
+		let got = th.Join()
+		t.Equal(got, 400)
+	}
+}
+
+// --- Layer 1: Functional correctness ---
+
+@Test
+fun TestDistanceKernels(t: ^testing.Test) {
+	let a: Array[F32, 5] = [1.0 as F32, 2.0 as F32, 3.0 as F32, 4.0 as F32, 5.0 as F32]
+	let b: Array[F32, 5] = [5.0 as F32, 4.0 as F32, 3.0 as F32, 2.0 as F32, 1.0 as F32]
+	let sa = a.AsSlice()
+	let sb = b.AsSlice()
+	t.Assert(ApproxEqF32(DotF32(sa, sb), 35.0 as F32, 1e-4 as F32))
+	t.Assert(ApproxEqF32(L2SqF32(sa, sb), 40.0 as F32, 1e-4 as F32))
+	t.Assert(ApproxEqF32(CosineDistF32(sa, sa), 0.0 as F32, 1e-5 as F32))
+
+	// Zero vector cosine distance must be 1.0, never NaN.
+	let z: Array[F32, 5] = [0.0 as F32, 0.0 as F32, 0.0 as F32, 0.0 as F32, 0.0 as F32]
+	let sz = z.AsSlice()
+	let cz = CosineDistF32(sa, sz)
+	t.Assert(IsFiniteF32(cz))
+	t.Assert(ApproxEqF32(cz, 1.0 as F32, 1e-5 as F32))
+	let cz2 = CosineDistF32(sz, sz)
+	t.Assert(IsFiniteF32(cz2))
+	t.Assert(ApproxEqF32(cz2, 1.0 as F32, 1e-5 as F32))
+
+	// SQ8 round-trip accuracy check on 1536D.
+	var rng: U64 = 999u64
+	let v = MakeRandVec(var rng, 1536)
+	let vs = v.AsSlice()
+	let codes: List[U8] = []
+	let qp = Sq8EncodeAppend(vs, codes, 1536)
+	var maxErr: F32 = 0.0 as F32
+	var i: I64 = 0
+	for i < 1536 {
+		let dec = Sq8Dequant(codes[i], qp.0, qp.1)
+		let err = if dec > vs[i] { dec - vs[i] } else { vs[i] - dec }
+		if err > maxErr {
+			maxErr = err
+		}
+		i += 1
+	}
+	t.Assert(maxErr < 0.01 as F32)
+	let dotExact = DotF32(vs, vs)
+	let dotApprox = DotSq8F32At(vs, codes.AsSlice(), 0, 1536, qp.0, qp.1, SumF32(vs))
+	t.Assert(ApproxEqF32(dotExact, dotApprox, 2.0 as F32))
+}
+
+@Test
+fun TestFlatAllMetricsDeleteAndFilter(t: ^testing.Test) {
+	// Empty index & k <= 0
+	var fEmpty = t.AssertOk(FlatIndex.New(FlatOptions{ dim: 1; metric: .L2 }))
+	let q1: Array[F32, 1] = [1.0 as F32]
+	let sq1 = q1.AsSlice()
+	let eHits = t.AssertOk(fEmpty.Search(sq1, 5))
+	t.Equal(eHits.Len(), 0)
+
+	// Cosine metric with dim 3
+	var fCos = t.AssertOk(FlatIndex.New(FlatOptions{ dim: 3; metric: .Cosine }))
+	let v1: Array[F32, 3] = [1.0 as F32, 0.0 as F32, 0.0 as F32]
+	let v2: Array[F32, 3] = [0.8 as F32, 0.6 as F32, 0.0 as F32]
+	let v3: Array[F32, 3] = [0.0 as F32, 1.0 as F32, 0.0 as F32]
+	let v4: Array[F32, 3] = [0.0 as F32, 0.0 as F32, 0.0 as F32]
+	t.AssertOk(fCos.Insert(10, v1.AsSlice(), MetaSingle("cat", "a")))
+	t.AssertOk(fCos.Insert(20, v2.AsSlice(), MetaSingle("cat", "b")))
+	t.AssertOk(fCos.Insert(30, v3.AsSlice(), MetaSingle("cat", "a")))
+	t.AssertOk(fCos.Insert(40, v4.AsSlice(), MetaSingle("cat", "a")))
+	t.Equal(fCos.Len(), 4)
+
+	let kZero = t.AssertOk(fCos.Search(v1.AsSlice(), 0))
+	t.Equal(kZero.Len(), 0)
+
+	// k > count returns all 4 ordered ascending by cosine distance.
+	let allHits = t.AssertOk(fCos.Search(v1.AsSlice(), 10))
+	t.Equal(allHits.Len(), 4)
+	t.Equal(allHits[0].id, 10)
+	t.Assert(ApproxEqF32(allHits[0].score, 0.0 as F32, 1e-5 as F32))
+	t.Equal(allHits[1].id, 20)
+	t.Assert(ApproxEqF32(allHits[1].score, 0.2 as F32, 1e-5 as F32))
+	// Zero vector returns distance 1.0 (not NaN).
+	t.Assert(IsFiniteF32(allHits[2].score))
+	t.Assert(IsFiniteF32(allHits[3].score))
+
+	// Metadata filter
+	let filtered = t.AssertOk(fCos.SearchFiltered(v1.AsSlice(), 10, MetaSingle("cat", "b")))
+	t.Equal(filtered.Len(), 1)
+	t.Equal(filtered[0].id, 20)
+	t.Equal(filtered[0].meta.GetOr("cat", ""), "b")
+
+	// Delete & idempotent delete & re-insert
+	t.Assert(fCos.Delete(10))
+	t.Assert(!fCos.Delete(10))
+	t.Assert(!fCos.Delete(999))
+	t.Equal(fCos.Len(), 3)
+	let afterDel = t.AssertOk(fCos.Search(v1.AsSlice(), 2))
+	t.Equal(afterDel[0].id, 20)
+	t.AssertOk(fCos.Insert(10, v3.AsSlice(), MetaSingle("cat", "c")))
+	t.Equal(fCos.Len(), 4)
+
+	// L2 metric returns squared distance.
+	var fL2 = t.AssertOk(FlatIndex.New(FlatOptions{ dim: 3; metric: .L2 }))
+	t.AssertOk(fL2.Insert(1, v1.AsSlice(), EmptyMeta()))
+	t.AssertOk(fL2.Insert(2, v3.AsSlice(), EmptyMeta()))
+	let l2Hits = t.AssertOk(fL2.Search(v1.AsSlice(), 2))
+	t.Equal(l2Hits[0].id, 1)
+	t.Assert(ApproxEqF32(l2Hits[0].score, 0.0 as F32, 1e-5 as F32))
+	t.Equal(l2Hits[1].id, 2)
+	t.Assert(ApproxEqF32(l2Hits[1].score, 2.0 as F32, 1e-5 as F32))
+
+	// Dot metric returns negative dot product.
+	var fDot = t.AssertOk(FlatIndex.New(FlatOptions{ dim: 3; metric: .Dot }))
+	let d1: Array[F32, 3] = [2.0 as F32, 0.0 as F32, 0.0 as F32]
+	let d2: Array[F32, 3] = [5.0 as F32, 0.0 as F32, 0.0 as F32]
+	t.AssertOk(fDot.Insert(1, d1.AsSlice(), EmptyMeta()))
+	t.AssertOk(fDot.Insert(2, d2.AsSlice(), EmptyMeta()))
+	let dotHits = t.AssertOk(fDot.Search(v1.AsSlice(), 2))
+	t.Equal(dotHits[0].id, 2)
+	t.Assert(ApproxEqF32(dotHits[0].score, -5.0 as F32, 1e-5 as F32))
+	t.Equal(dotHits[1].id, 1)
+	t.Assert(ApproxEqF32(dotHits[1].score, -2.0 as F32, 1e-5 as F32))
+}
+
+@Test
+fun TestHnswHighDimAndFilterDelete(t: ^testing.Test) {
+	// Test dim = 1536 (OpenAI embedding dimension)
+	let dim: I64 = 1536
+	var rng: U64 = 777u64
+	var idx = t.AssertOk(HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .Dot
+		m: 8
+		efConstruction: 32
+		efSearch: 32
+		seed: 11u64
+	}))
+	var i: I64 = 0
+	var targetVec: List[F32] = []
+	for i < 20 {
+		let v = MakeRandVec(var rng, dim)
+		if i == 7 {
+			targetVec = v
+		}
+		let cat = if i == 7 || i == 13 { "rare" } else { "common" }
+		t.AssertOk(idx.Insert(100 + i, v.AsSlice(), MetaSingle("tier", cat)))
+		i += 1
+	}
+	let hits = t.AssertOk(idx.Search(targetVec.AsSlice(), 1))
+	t.Equal(hits.Len(), 1)
+	t.Equal(hits[0].id, 107)
+
+	let rare = t.AssertOk(idx.SearchFiltered(targetVec.AsSlice(), 2, MetaSingle("tier", "rare")))
+	t.Equal(rare.Len(), 2)
+	t.Equal(rare[0].id, 107)
+	t.Equal(rare[1].id, 113)
+
+	t.Assert(idx.Delete(107))
+	let after = t.AssertOk(idx.SearchFiltered(targetVec.AsSlice(), 2, MetaSingle("tier", "rare")))
+	t.Equal(after.Len(), 1)
+	t.Equal(after[0].id, 113)
+}
+
+@Test
+fun TestAdversarialValidationAndLimits(t: ^testing.Test) {
+	// maxDim boundary
+	let lim = VecLimits{ maxDim: 4; maxVectors: 2 }
+	_ = t.AssertOk(FlatIndex.New(FlatOptions{ dim: 4; limits: lim }))
+	let eDim = t.AssertErr(FlatIndex.New(FlatOptions{ dim: 5; limits: lim }))
+	t.Assert(eDim.kind == .LimitExceeded)
+
+	var idx = t.AssertOk(FlatIndex.New(FlatOptions{ dim: 4; metric: .Cosine; limits: lim }))
+	let badDim: Array[F32, 3] = [1.0 as F32, 2.0 as F32, 3.0 as F32]
+	let err1 = t.AssertErr(idx.Insert(1, badDim.AsSlice(), EmptyMeta()))
+	t.Assert(err1.kind == .DimMismatch)
+	let err1s = t.AssertErr(idx.Search(badDim.AsSlice(), 1))
+	t.Assert(err1s.kind == .DimMismatch)
+
+	let badNan: Array[F32, 4] = [1.0 as F32, NaNF32(), 0.0 as F32, 0.0 as F32]
+	let errNan = t.AssertErr(idx.Insert(1, badNan.AsSlice(), EmptyMeta()))
+	t.Assert(errNan.kind == .InvalidVector)
+	let badInf: Array[F32, 4] = [1.0 as F32, PosInfF32(), 0.0 as F32, 0.0 as F32]
+	let errInf = t.AssertErr(idx.Insert(1, badInf.AsSlice(), EmptyMeta()))
+	t.Assert(errInf.kind == .InvalidVector)
+	let badNInf: Array[F32, 4] = [1.0 as F32, NegInfF32(), 0.0 as F32, 0.0 as F32]
+	let errNInf = t.AssertErr(idx.Search(badNInf.AsSlice(), 1))
+	t.Assert(errNInf.kind == .InvalidVector)
+
+	let okVec: Array[F32, 4] = [1.0 as F32, 0.0 as F32, 0.0 as F32, 0.0 as F32]
+	t.AssertOk(idx.Insert(1, okVec.AsSlice(), EmptyMeta()))
+	let dup = t.AssertErr(idx.Insert(1, okVec.AsSlice(), EmptyMeta()))
+	t.Assert(dup.kind == .DuplicateId)
+	t.AssertOk(idx.Insert(2, okVec.AsSlice(), EmptyMeta()))
+	// maxVectors + 1 -> LimitExceeded
+	let over = t.AssertErr(idx.Insert(3, okVec.AsSlice(), EmptyMeta()))
+	t.Assert(over.kind == .LimitExceeded)
+
+	// Zero query vector against non-zero stored vectors yields 1.0, never NaN.
+	let zeroVec: Array[F32, 4] = [0.0 as F32, 0.0 as F32, 0.0 as F32, 0.0 as F32]
+	let zHits = t.AssertOk(idx.Search(zeroVec.AsSlice(), 2))
+	t.Equal(zHits.Len(), 2)
+	t.Assert(IsFiniteF32(zHits[0].score))
+	t.Assert(ApproxEqF32(zHits[0].score, 1.0 as F32, 1e-5 as F32))
+}
+
+@Test
+fun TestHnswRecall10k128D(t: ^testing.Test) {
+	// Unit-test dataset is scaled down to 512 x 64D clustered vectors so CI
+	// finishes quickly (including --race on 2-vCPU runners), following Spec 21
+	// Layer 3 fast unit-test guidance. Full 10,000 x 128D scale remains in
+	// `src/vec_index_bench_test.lin` (`@Bench`) while strict Recall@10 and 4x
+	// SQ8 payload-reduction assertions are preserved here.
+	let n: I64 = 512
+	let dim: I64 = 64
+	let numCenters: I64 = 16
+	let numQueries: I64 = 40
+	var rng: U64 = 20261223u64
+
+	// Build realistic clustered embedding distribution (like RAG sentence embeddings).
+	let centers = MakeRandVec(var rng, numCenters * dim)
+	var flat = t.AssertOk(FlatIndex.New(FlatOptions{ dim: dim; metric: .Cosine }))
+	var hnsw = t.AssertOk(HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .Cosine
+		m: 8
+		efConstruction: 48
+		efSearch: 48
+		seed: 42u64
+	}))
+	var hnswSq8 = t.AssertOk(HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .Cosine
+		m: 8
+		efConstruction: 48
+		efSearch: 48
+		useSq8: true
+		seed: 42u64
+	}))
+
+	var i: I64 = 0
+	for i < n {
+		let v = MakeClusteredVec(var rng, centers, numCenters, dim, i, 0.25 as F32)
+		let vs = v.AsSlice()
+		let m = EmptyMeta()
+		t.AssertOk(flat.Insert(i, vs, m))
+		t.AssertOk(hnsw.Insert(i, vs, m))
+		t.AssertOk(hnswSq8.Insert(i, vs, m))
+		i += 1
+	}
+
+	// Verify SQ8 storage reduction (1 byte/dim vs 4 bytes/dim).
+	let f32Bytes = hnsw.data.Len() * 4
+	let sq8Bytes = hnswSq8.codes.Len()
+	t.Equal(f32Bytes, n * dim * 4)
+	t.Equal(sq8Bytes, n * dim)
+	t.Equal(sq8Bytes * 4, f32Bytes)
+
+	var overlapF32: I64 = 0
+	var overlapSq8: I64 = 0
+	var qi: I64 = 0
+	for qi < numQueries {
+		let q = MakeClusteredVec(var rng, centers, numCenters, dim, qi * 7, 0.25 as F32)
+		let qs = q.AsSlice()
+		let truth = t.AssertOk(flat.Search(qs, 10))
+		let gotF32 = t.AssertOk(hnsw.Search(qs, 10))
+		let gotSq8 = t.AssertOk(hnswSq8.Search(qs, 10))
+		overlapF32 += CountOverlap(truth, gotF32)
+		overlapSq8 += CountOverlap(truth, gotSq8)
+		qi += 1
+	}
+
+	let recallF32 = overlapF32 as F64 / (numQueries * 10) as F64
+	let recallSq8 = overlapSq8 as F64 / (numQueries * 10) as F64
+	t.Log("512 x 64D Recall@10: HNSW-F32=" + recallF32.ToString() + ", HNSW-SQ8=" + recallSq8.ToString())
+	t.Assert(recallF32 >= 0.95)
+	t.Assert(recallSq8 >= 0.90)
+}

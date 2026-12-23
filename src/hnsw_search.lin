@@ -1,0 +1,153 @@
+//! Read-only, race-safe HNSW search methods (`GreedyLayer`, `SearchLayer`, `Search`, `SearchFiltered`).
+
+def HnswIndex {
+	/// Greedy single-candidate descent on one layer.
+	fun GreedyLayer(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, start: I32, startDist: F32, layer: I32, dataSlice: Slice[F32], codeSlice: Slice[U8]) -> struct(I32, F32) {
+		var curr = start
+		var currDist = startDist
+		var improved = true
+		for improved {
+			improved = false
+			let deg = self.NeighborDeg(curr, layer)
+			let base = self.NeighborOffset(curr, layer)
+			var i: I64 = 0
+			for i < deg {
+				let nb = if layer == 0 { self.l0Adj[base + i] } else { self.upperAdj[base + i] }
+				let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, codeSlice)
+				if d < currDist {
+					curr = nb
+					currDist = d
+					improved = true
+				}
+				i += 1
+			}
+		}
+		.(curr, currDist)
+	}
+
+	/// Read-only beam search on `layer` returning a `DistMaxHeap` of up to `ef` closest candidates.
+	fun SearchLayer(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, entry: I32, entryDist: F32, ef: I64, layer: I32, dataSlice: Slice[F32], codeSlice: Slice[U8]) -> DistMaxHeap {
+		let visCap = if ef * 8 > 512 { ef * 8 } else { 512 }
+		var vis = VisitedSet.WithCapacity(visCap)
+		_ = vis.Insert(entry)
+		var cands = DistMinHeap.WithCapacity(ef + 16)
+		var res = DistMaxHeap.WithCapacity(ef + 1)
+		cands.Push(entryDist, entry)
+		res.Push(entryDist, entry)
+		for !cands.IsEmpty() {
+			let cur = cands.Pop()
+			let curDist = cur.0
+			let curId = cur.1
+			if res.Len() >= ef && curDist > res.PeekDist() { break }
+			let deg = self.NeighborDeg(curId, layer)
+			let base = self.NeighborOffset(curId, layer)
+			var i: I64 = 0
+			for i < deg {
+				let nb = if layer == 0 { self.l0Adj[base + i] } else { self.upperAdj[base + i] }
+				if vis.Insert(nb) {
+					let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, codeSlice)
+					if res.Len() < ef || d < res.PeekDist() {
+						cands.Push(d, nb)
+						res.Push(d, nb)
+						if res.Len() > ef {
+							_ = res.Pop()
+						}
+					}
+				}
+				i += 1
+			}
+		}
+		res
+	}
+
+	/// Searches for the `k` approximate nearest live vectors matching `filter` (read-only and race-safe).
+	pub fun SearchFiltered(self, query: Slice[F32], k: I64, filter: Map[String, String]) -> List[SearchHit] ! VecError {
+		let vcode = ValidateVectorCode(query, self.dim)
+		if vcode == 1 {
+			return .Err(VecError.New(.DimMismatch, "query length does not match index dim"))
+		}
+		if vcode == 2 {
+			return .Err(VecError.New(.InvalidVector, "query contains NaN or Inf"))
+		}
+		if k <= 0 || self.liveCount == 0 || self.entryPoint < 0 { return .Ok([]) }
+		let cap = if k < self.liveCount { k } else { self.liveCount }
+		var qSlice = query
+		var qZero = false
+		let normBuf = List[F32].WithCapacity(self.dim)
+		if self.metric == .Cosine {
+			qZero = NormalizeAppend(query, normBuf, self.dim)
+			qSlice = normBuf.AsSlice()
+		}
+		let qSum = if self.useSq8 { SumF32(qSlice) } else { 0.0 as F32 }
+		let dataSlice = self.data.AsSlice()
+		let codeSlice = self.codes.AsSlice()
+		let hasFilter = filter.Len() > 0
+
+		var curr = self.entryPoint
+		var currDist = self.DistQuerySlot(qSlice, qZero, qSum, curr as I64, dataSlice, codeSlice)
+		var lc = self.maxLevel
+		for lc > 0 {
+			let step = self.GreedyLayer(qSlice, qZero, qSum, curr, currDist, lc, dataSlice, codeSlice)
+			curr = step.0
+			currDist = step.1
+			lc -= 1
+		}
+
+		var ef = if self.efSearch > cap { self.efSearch } else { cap }
+		if hasFilter {
+			let expanded = if ef * 2 > cap * 4 { ef * 2 } else { cap * 4 }
+			ef = expanded
+		}
+		let deletedCount = self.ids.Len() - self.liveCount
+		if deletedCount > 0 {
+			ef += deletedCount
+		}
+		if ef > self.ids.Len() {
+			ef = self.ids.Len()
+		}
+
+		var raw = self.SearchLayer(qSlice, qZero, qSum, curr, currDist, ef, 0, dataSlice, codeSlice)
+		var out = DistMaxHeap.WithCapacity(cap)
+		for !raw.IsEmpty() {
+			let p = raw.Pop()
+			let slot = p.1 as I64
+			if !self.deleted[slot] {
+				if !hasFilter || MatchesFilter(self.metas[slot], filter) {
+					if out.Len() < cap {
+						out.Push(p.0, p.1)
+					} else if p.0 < out.PeekDist() {
+						_ = out.Pop()
+						out.Push(p.0, p.1)
+					}
+				}
+			}
+		}
+
+		// If selective filtering left fewer than `cap` matches, fall back to exact scan.
+		if hasFilter && out.Len() < cap {
+			out.Clear()
+			let total = self.ids.Len()
+			var i: I64 = 0
+			for i < total {
+				if !self.deleted[i] && MatchesFilter(self.metas[i], filter) {
+					let d = self.DistQuerySlot(qSlice, qZero, qSum, i, dataSlice, codeSlice)
+					if out.Len() < cap {
+						out.Push(d, i as I32)
+					} else if d < out.PeekDist() {
+						_ = out.Pop()
+						out.Push(d, i as I32)
+					}
+				}
+				i += 1
+			}
+		}
+
+		.Ok(DrainHeapToHits(var out, self.ids, self.metas))
+	}
+
+	/// Searches for the `k` approximate nearest live vectors (read-only and race-safe).
+	pub fun Search(self, query: Slice[F32], k: I64) -> List[SearchHit] ! VecError {
+		let empty: Map[String, String] = Map.New()
+		self.SearchFiltered(query, k, empty)
+	}
+}

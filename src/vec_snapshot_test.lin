@@ -1,0 +1,178 @@
+//! Snapshot round-trip and corrupt-snapshot adversarial tests for `vec-index`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.hash
+import std.path
+import std.testing
+
+@Test
+fun TestSnapshotRoundTrip(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let flatPath = path.Path.New(dir).Join("flat.lvec").AsString()
+	let hnswPath = path.Path.New(dir).Join("hnsw.lvec").AsString()
+	let hnswSq8Path = path.Path.New(dir).Join("hnsw_sq8.lvec").AsString()
+	let emptyPath = path.Path.New(dir).Join("empty.lvec").AsString()
+
+	// Empty HNSW snapshot round-trip
+	let emptyIdx = t.AssertOk(HnswIndex.New(HnswOptions{ dim: 8; metric: .L2 }))
+	t.AssertOk(emptyIdx.Save(emptyPath))
+	let emptyLoaded = t.AssertOk(HnswIndex.Load(emptyPath))
+	t.Equal(emptyLoaded.Len(), 0)
+	t.Equal(emptyLoaded.Dim(), 8)
+	t.Assert(emptyLoaded.MetricKind() == .L2)
+
+	let dim: I64 = 16
+	var rng: U64 = 4242u64
+	var flat = t.AssertOk(FlatIndex.New(FlatOptions{ dim: dim; metric: .L2 }))
+	var hnsw = t.AssertOk(HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .Cosine
+		m: 8
+		efConstruction: 64
+		efSearch: 32
+		seed: 5u64
+	}))
+	var hnswSq8 = t.AssertOk(HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .Cosine
+		m: 8
+		efConstruction: 64
+		efSearch: 32
+		useSq8: true
+		seed: 5u64
+	}))
+
+	var i: I64 = 0
+	for i < 80 {
+		let v = MakeRandVec(var rng, dim)
+		let vs = v.AsSlice()
+		let meta = MetaSingle("k", "val_" + i.ToString())
+		t.AssertOk(flat.Insert(i, vs, meta))
+		t.AssertOk(hnsw.Insert(i, vs, meta))
+		t.AssertOk(hnswSq8.Insert(i, vs, meta))
+		i += 1
+	}
+	t.Assert(flat.Delete(5))
+	t.Assert(hnsw.Delete(5))
+	t.Assert(hnswSq8.Delete(5))
+
+	// Save twice to exercise overwrite / rename replacement (C13).
+	t.AssertOk(flat.Save(flatPath))
+	t.AssertOk(flat.Save(flatPath))
+	t.AssertOk(hnsw.Save(hnswPath))
+	t.AssertOk(hnswSq8.Save(hnswSq8Path))
+
+	let flatLoaded = t.AssertOk(FlatIndex.Load(flatPath))
+	let hnswLoaded = t.AssertOk(HnswIndex.Load(hnswPath))
+	let sq8Loaded = t.AssertOk(HnswIndex.Load(hnswSq8Path))
+
+	t.Equal(flatLoaded.Len(), 79)
+	t.Equal(hnswLoaded.Len(), 79)
+	t.Equal(sq8Loaded.Len(), 79)
+	t.Assert(sq8Loaded.IsSq8())
+
+	let q = MakeRandVec(var rng, dim)
+	let qs = q.AsSlice()
+
+	let f1 = t.AssertOk(flat.Search(qs, 5))
+	let f2 = t.AssertOk(flatLoaded.Search(qs, 5))
+	t.Equal(f1.Len(), f2.Len())
+	i = 0
+	for i < f1.Len() {
+		t.Equal(f1[i].id, f2[i].id)
+		t.Assert(ApproxEqF32(f1[i].score, f2[i].score, 1e-6 as F32))
+		t.Equal(f2[i].meta.GetOr("k", ""), "val_" + f2[i].id.ToString())
+		i += 1
+	}
+
+	let h1 = t.AssertOk(hnsw.Search(qs, 5))
+	let h2 = t.AssertOk(hnswLoaded.Search(qs, 5))
+	t.Equal(h1.Len(), h2.Len())
+	i = 0
+	for i < h1.Len() {
+		t.Equal(h1[i].id, h2[i].id)
+		t.Assert(ApproxEqF32(h1[i].score, h2[i].score, 1e-6 as F32))
+		i += 1
+	}
+
+	let s1 = t.AssertOk(hnswSq8.Search(qs, 5))
+	let s2 = t.AssertOk(sq8Loaded.Search(qs, 5))
+	t.Equal(s1.Len(), s2.Len())
+	i = 0
+	for i < s1.Len() {
+		t.Equal(s1[i].id, s2[i].id)
+		t.Assert(ApproxEqF32(s1[i].score, s2[i].score, 1e-6 as F32))
+		i += 1
+	}
+}
+
+// --- Layer 2: Adversarial & security matrix ---
+
+@Test
+fun TestAdversarialCorruptSnapshots(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let missing = path.Path.New(dir).Join("missing.lvec").AsString()
+	let eMiss = t.AssertErr(FlatIndex.Load(missing))
+	t.Assert(eMiss.kind == .Io)
+
+	let goodPath = path.Path.New(dir).Join("good.lvec").AsString()
+	var idx = t.AssertOk(FlatIndex.New(FlatOptions{ dim: 4; metric: .L2 }))
+	let v: Array[F32, 4] = [1.0 as F32, 2.0 as F32, 3.0 as F32, 4.0 as F32]
+	t.AssertOk(idx.Insert(1, v.AsSlice(), EmptyMeta()))
+	t.AssertOk(idx.Save(goodPath))
+	let goodBytes = t.AssertOk(fs.ReadBytes(goodPath))
+
+	// Wrong kind (Flat loaded as Hnsw)
+	let eKind = t.AssertErr(HnswIndex.Load(goodPath))
+	t.Assert(eKind.kind == .Corrupt)
+
+	// Truncated file
+	let truncPath = path.Path.New(dir).Join("trunc.lvec").AsString()
+	t.AssertOk(fs.WriteBytes(truncPath, goodBytes.AsSlice()[0..12]))
+	let eTrunc = t.AssertErr(FlatIndex.Load(truncPath))
+	t.Assert(eTrunc.kind == .Corrupt)
+
+	// Bad magic
+	let magicBuf = List[U8].WithCapacity(goodBytes.Len())
+	for b in goodBytes {
+		magicBuf.Push(b)
+	}
+	magicBuf[0] = b'X'
+	let magicPath = path.Path.New(dir).Join("magic.lvec").AsString()
+	t.AssertOk(fs.WriteBytes(magicPath, magicBuf.AsSlice()))
+	let eMagic = t.AssertErr(FlatIndex.Load(magicPath))
+	t.Assert(eMagic.kind == .Corrupt)
+
+	// Flipped payload byte -> CRC32 mismatch
+	let crcBuf = List[U8].WithCapacity(goodBytes.Len())
+	for b in goodBytes {
+		crcBuf.Push(b)
+	}
+	crcBuf[crcBuf.Len() - 1] = crcBuf[crcBuf.Len() - 1] ^ 0x01u8
+	let crcPath = path.Path.New(dir).Join("crc.lvec").AsString()
+	t.AssertOk(fs.WriteBytes(crcPath, crcBuf.AsSlice()))
+	let eCrc = t.AssertErr(FlatIndex.Load(crcPath))
+	t.Assert(eCrc.kind == .Corrupt)
+
+	// Trailing garbage byte with recomputed CRC32
+	let trailBuf = List[U8].WithCapacity(goodBytes.Len() + 1)
+	for b in goodBytes {
+		trailBuf.Push(b)
+	}
+	trailBuf.Push(0xAAu8)
+	let tcrc = hash.Crc32(trailBuf.AsSlice()[10..trailBuf.Len()])
+	trailBuf[6] = (tcrc & 0xFFu32) as U8
+	trailBuf[7] = (tcrc >> 8u32 & 0xFFu32) as U8
+	trailBuf[8] = (tcrc >> 16u32 & 0xFFu32) as U8
+	trailBuf[9] = (tcrc >> 24u32 & 0xFFu32) as U8
+	let trailPath = path.Path.New(dir).Join("trail.lvec").AsString()
+	t.AssertOk(fs.WriteBytes(trailPath, trailBuf.AsSlice()))
+	let eTrail = t.AssertErr(FlatIndex.Load(trailPath))
+	t.Assert(eTrail.kind == .Corrupt)
+
+	// Forged dim exceeding custom maxDim with valid CRC32
+	let eLim = t.AssertErr(FlatIndex.LoadWithLimits(goodPath, VecLimits{ maxDim: 2; maxVectors: 100 }))
+	t.Assert(eLim.kind == .LimitExceeded)
+}

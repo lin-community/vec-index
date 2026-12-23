@@ -1,0 +1,483 @@
+//! CRC32-verified binary snapshot persistence for `FlatIndex` and `HnswIndex`.
+//!
+//! File format: `[magic:"LVEC"][ver:2 LE][crc32:4 LE][dim:4 LE][kind:1][metric:1][flags:1][rsv:1][count:4 LE][live:4 LE]...`
+//! Guarded by `BuildTarget.HAS_FS` so memory-only indexes stay portable to `wasm32`/`js`.
+//! Writes go to a sibling temp file -> `Sync()` -> `Close()` -> `fs.Rename()` (C13/Windows safe).
+//! Note (C17 / #ISSUE-065): On Linux `0.20.2`, `File.Sync()` calls `fflush` only (pure Lin, zero FFI).
+
+@file:When(BuildTarget.HAS_FS)
+
+import core.math
+import std.fs
+import std.hash
+
+fun WriteAtomicBytes(path: String, data: Slice[U8]) -> Unit ! VecError {
+	let tmpPath = path + ".lvec.tmp"
+	match fs.File.Create(tmpPath) {
+		.Err(e) => return .Err(VecError.New(.Io, "failed to create temp snapshot: " + e.ToString()))
+		.Ok(file) => {
+			var f = file
+			var written: I64 = 0
+			let total = data.Len()
+			for written < total {
+				match f.Write(data[written..total]) {
+					.Ok(n) => {
+						if n <= 0 {
+							f.Close()
+							_ = fs.Remove(tmpPath)
+							return .Err(VecError.New(.Io, "short write saving snapshot"))
+						}
+						written += n
+					}
+					.Err(e) => {
+						f.Close()
+						_ = fs.Remove(tmpPath)
+						return .Err(VecError.New(.Io, "write failed: " + e.ToString()))
+					}
+				}
+			}
+			match f.Sync() {
+				.Ok(_) => {}
+				.Err(e) => {
+					f.Close()
+					_ = fs.Remove(tmpPath)
+					return .Err(VecError.New(.Io, "sync failed: " + e.ToString()))
+				}
+			}
+			f.Close()
+		}
+	}
+	match fs.Rename(tmpPath, path) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => {
+			_ = fs.Remove(tmpPath)
+			.Err(VecError.New(.Io, "rename failed: " + e.ToString()))
+		}
+	}
+}
+
+fun FinalizeSnapshotHeader(payload: List[U8]) -> List[U8] {
+	let pSlice = payload.AsSlice()
+	let crc = hash.Crc32(pSlice)
+	let out = List[U8].WithCapacity(10 + payload.Len())
+	out.Push(b'L')
+	out.Push(b'V')
+	out.Push(b'E')
+	out.Push(b'C')
+	PutU16LE(out, SNAPSHOT_VER)
+	PutU32LE(out, crc)
+	var i: I64 = 0
+	let n = pSlice.Len()
+	for i < n {
+		out.Push(pSlice[i])
+		i += 1
+	}
+	out
+}
+
+struct SnapshotHeader {
+	dim: I64
+	kind: U8
+	metric: Metric
+	useSq8: Bool
+	count: I64
+	liveCount: I64
+}
+
+fun VerifyAndParseHeader(raw: Slice[U8], expectKind: U8, limits: VecLimits) -> struct(SnapshotHeader, BufReader) ! VecError {
+	if raw.Len() < HEADER_LEN {
+		return .Err(VecError.New(.Corrupt, "snapshot too short"))
+	}
+	if raw[0] != b'L' || raw[1] != b'V' || raw[2] != b'E' || raw[3] != b'C' {
+		return .Err(VecError.New(.Corrupt, "invalid snapshot magic"))
+	}
+	let ver = raw[4] as U16 | raw[5] as U16 << 8u16
+	if ver != SNAPSHOT_VER {
+		return .Err(VecError.New(.Corrupt, "unsupported snapshot version"))
+	}
+	let wantCrc = raw[6] as U32 | raw[7] as U32 << 8u32 | raw[8] as U32 << 16u32 | raw[9] as U32 << 24u32
+	let gotCrc = hash.Crc32(raw[10..raw.Len()])
+	if gotCrc != wantCrc {
+		return .Err(VecError.New(.Corrupt, "snapshot CRC32 mismatch"))
+	}
+	var r = BufReader{ data: raw; pos: 10 }
+	let dim = try r.ReadU32LE() as I64
+	let kind = try r.ReadU8()
+	let metricByte = try r.ReadU8()
+	let flags = try r.ReadU8()
+	_ = try r.ReadU8()
+	let count = try r.ReadU32LE() as I64
+	let liveCount = try r.ReadU32LE() as I64
+	if kind != expectKind {
+		return .Err(VecError.New(.Corrupt, "snapshot index kind mismatch"))
+	}
+	if limits.maxDim <= 0 || limits.maxVectors <= 0 {
+		return .Err(VecError.New(.LimitExceeded, "limits must be positive"))
+	}
+	if dim <= 0 || dim > limits.maxDim {
+		return .Err(VecError.New(.LimitExceeded, "snapshot dim invalid or exceeds maxDim"))
+	}
+	if count < 0 || count > limits.maxVectors {
+		return .Err(VecError.New(.LimitExceeded, "snapshot vector count exceeds maxVectors"))
+	}
+	if liveCount < 0 || liveCount > count {
+		return .Err(VecError.New(.Corrupt, "snapshot liveCount invalid"))
+	}
+	let metric = try U8ToMetric(metricByte)
+	let hdr = SnapshotHeader{
+		dim: dim
+		kind: kind
+		metric: metric
+		useSq8: flags & 1u8 != 0u8
+		count: count
+		liveCount: liveCount
+	}
+	.Ok(.(hdr, r))
+}
+
+fun EncodePayloadHeader(payload: List[U8], dim: I64, kind: U8, metric: Metric, useSq8: Bool, count: I64, liveCount: I64) {
+	PutU32LE(payload, dim as U32)
+	payload.Push(kind)
+	payload.Push(MetricToU8(metric))
+	payload.Push(if useSq8 { 1u8 } else { 0u8 })
+	payload.Push(0u8)
+	PutU32LE(payload, count as U32)
+	PutU32LE(payload, liveCount as U32)
+}
+
+fun EncodeSlots(payload: List[U8], dim: I64, useSq8: Bool, ids: List[I64], deleted: List[Bool], isZero: List[Bool], metas: List[Map[String, String]], data: List[F32], codes: List[U8], sq8Min: List[F32], sq8Scale: List[F32]) {
+	let count = ids.Len()
+	var i: I64 = 0
+	for i < count {
+		PutI64LE(payload, ids[i])
+		payload.Push(if deleted[i] { 1u8 } else { 0u8 })
+		payload.Push(if isZero[i] { 1u8 } else { 0u8 })
+		let base = i * dim
+		if useSq8 {
+			PutF32LE(payload, sq8Min[i])
+			PutF32LE(payload, sq8Scale[i])
+			var d: I64 = 0
+			for d < dim {
+				payload.Push(codes[base + d])
+				d += 1
+			}
+		} else {
+			var d: I64 = 0
+			for d < dim {
+				PutF32LE(payload, data[base + d])
+				d += 1
+			}
+		}
+		let m = metas[i]
+		PutU32LE(payload, m.Len() as U32)
+		for k, v in m {
+			PutStr(payload, k)
+			PutStr(payload, v)
+		}
+		i += 1
+	}
+}
+
+fun DecodeSlots(var r: BufReader, hdr: SnapshotHeader, ids: List[I64], deleted: List[Bool], isZero: List[Bool], metas: List[Map[String, String]], idToSlot: Map[I64, I32], data: List[F32], codes: List[U8], sq8Min: List[F32], sq8Scale: List[F32]) -> Unit ! VecError {
+	let minVecBytes = if hdr.useSq8 { 8 + hdr.dim } else { hdr.dim * 4 }
+	let minSlotBytes = 14 + minVecBytes
+	if hdr.count > 0 && r.Rem() / minSlotBytes < hdr.count {
+		return .Err(VecError.New(.Corrupt, "snapshot truncated for declared vector count"))
+	}
+	var actualLive: I64 = 0
+	var i: I64 = 0
+	for i < hdr.count {
+		let id = try r.ReadI64LE()
+		let delB = try r.ReadU8()
+		let zeroB = try r.ReadU8()
+		if delB > 1u8 || zeroB > 1u8 {
+			return .Err(VecError.New(.Corrupt, "invalid boolean flag in snapshot"))
+		}
+		let isDel = delB == 1u8
+		if hdr.useSq8 {
+			let vmin = try r.ReadF32LE()
+			let scale = try r.ReadF32LE()
+			if r.Rem() < hdr.dim {
+				return .Err(VecError.New(.Corrupt, "snapshot truncated reading SQ8 codes"))
+			}
+			sq8Min.Push(vmin)
+			sq8Scale.Push(scale)
+			var d: I64 = 0
+			for d < hdr.dim {
+				codes.Push(try r.ReadU8())
+				d += 1
+			}
+		} else {
+			if r.Rem() < hdr.dim * 4 {
+				return .Err(VecError.New(.Corrupt, "snapshot truncated reading F32 vector"))
+			}
+			var d: I64 = 0
+			for d < hdr.dim {
+				data.Push(try r.ReadF32LE())
+				d += 1
+			}
+		}
+		let metaCount = try r.ReadU32LE() as I64
+		if metaCount < 0 || metaCount > r.Rem() / 8 {
+			return .Err(VecError.New(.Corrupt, "snapshot metadata count out of bounds"))
+		}
+		let meta: Map[String, String] = Map.New()
+		var mi: I64 = 0
+		for mi < metaCount {
+			let mk = try r.ReadStr()
+			let mv = try r.ReadStr()
+			meta.Set(mk, mv)
+			mi += 1
+		}
+		ids.Push(id)
+		deleted.Push(isDel)
+		isZero.Push(zeroB == 1u8)
+		metas.Push(meta)
+		if !isDel {
+			idToSlot.Set(id, i as I32)
+			actualLive += 1
+		} else if !idToSlot.Has(id) {
+			idToSlot.Set(id, i as I32)
+		}
+		i += 1
+	}
+	if actualLive != hdr.liveCount {
+		return .Err(VecError.New(.Corrupt, "snapshot liveCount mismatch"))
+	}
+	.Ok(.())
+}
+
+def FlatIndex {
+	/// Saves this `FlatIndex` to `path` with CRC32 integrity verification.
+	pub fun Save(self, path: String) -> Unit ! VecError {
+		let payload: List[U8] = []
+		EncodePayloadHeader(payload, self.dim, KIND_FLAT, self.metric, self.useSq8, self.ids.Len(), self.liveCount)
+		EncodeSlots(payload, self.dim, self.useSq8, self.ids, self.deleted, self.isZero, self.metas, self.data, self.codes, self.sq8Min, self.sq8Scale)
+		let frame = FinalizeSnapshotHeader(payload)
+		WriteAtomicBytes(path, frame.AsSlice())
+	}
+
+	/// Loads a `FlatIndex` from `path` using custom `limits`.
+	pub fun LoadWithLimits(path: String, limits: VecLimits) -> FlatIndex ! VecError {
+		let rawList = match fs.ReadBytes(path) {
+			.Ok(b) => b
+			.Err(e) => return .Err(VecError.New(.Io, "failed to read snapshot: " + e.ToString()))
+		}
+		let parsed = try VerifyAndParseHeader(rawList.AsSlice(), KIND_FLAT, limits)
+		let hdr = parsed.0
+		var r = parsed.1
+		let idx = FlatIndex{
+			dim: hdr.dim
+			metric: hdr.metric
+			useSq8: hdr.useSq8
+			limits: limits
+			ids: []
+			deleted: []
+			isZero: []
+			metas: []
+			idToSlot: Map.New()
+			liveCount: hdr.liveCount
+			data: []
+			codes: []
+			sq8Min: []
+			sq8Scale: []
+		}
+		try DecodeSlots(var r, hdr, idx.ids, idx.deleted, idx.isZero, idx.metas, idx.idToSlot, idx.data, idx.codes, idx.sq8Min, idx.sq8Scale)
+		if r.Rem() != 0 {
+			return .Err(VecError.New(.Corrupt, "unexpected trailing bytes in snapshot"))
+		}
+		.Ok(idx)
+	}
+
+	/// Loads a `FlatIndex` from `path` using default `VecLimits`.
+	pub fun Load(path: String) -> FlatIndex ! VecError {
+		FlatIndex.LoadWithLimits(path, VecLimits{})
+	}
+}
+
+def HnswIndex {
+	/// Saves this `HnswIndex` to `path` with CRC32 integrity verification.
+	pub fun Save(self, path: String) -> Unit ! VecError {
+		let payload: List[U8] = []
+		let count = self.ids.Len()
+		EncodePayloadHeader(payload, self.dim, KIND_HNSW, self.metric, self.useSq8, count, self.liveCount)
+		EncodeSlots(payload, self.dim, self.useSq8, self.ids, self.deleted, self.isZero, self.metas, self.data, self.codes, self.sq8Min, self.sq8Scale)
+		PutU32LE(payload, self.m as U32)
+		PutU32LE(payload, self.efConstruction as U32)
+		PutU32LE(payload, self.efSearch as U32)
+		PutU64LE(payload, self.seed)
+		PutU64LE(payload, self.rngState)
+		PutI32LE(payload, self.entryPoint)
+		PutI32LE(payload, self.maxLevel)
+		var i: I64 = 0
+		for i < count {
+			let lvl = self.nodeLevel[i]
+			PutI32LE(payload, lvl)
+			let deg0 = self.l0Deg[i] as I64
+			PutU32LE(payload, deg0 as U32)
+			let base0 = i * self.mMax0
+			var j: I64 = 0
+			for j < deg0 {
+				PutI32LE(payload, self.l0Adj[base0 + j])
+				j += 1
+			}
+			var lc: I32 = 1
+			for lc <= lvl {
+				let uSlot = self.upperBase[i] as I64 + (lc - 1) as I64
+				let deg = self.upperDeg[uSlot] as I64
+				PutU32LE(payload, deg as U32)
+				let base = uSlot * self.m
+				j = 0
+				for j < deg {
+					PutI32LE(payload, self.upperAdj[base + j])
+					j += 1
+				}
+				lc += 1
+			}
+			i += 1
+		}
+		let frame = FinalizeSnapshotHeader(payload)
+		WriteAtomicBytes(path, frame.AsSlice())
+	}
+
+	/// Loads an `HnswIndex` from `path` using custom `limits`.
+	pub fun LoadWithLimits(path: String, limits: VecLimits) -> HnswIndex ! VecError {
+		let rawList = match fs.ReadBytes(path) {
+			.Ok(b) => b
+			.Err(e) => return .Err(VecError.New(.Io, "failed to read snapshot: " + e.ToString()))
+		}
+		let parsed = try VerifyAndParseHeader(rawList.AsSlice(), KIND_HNSW, limits)
+		let hdr = parsed.0
+		var r = parsed.1
+		let ids: List[I64] = []
+		let deleted: List[Bool] = []
+		let isZero: List[Bool] = []
+		let metas: List[Map[String, String]] = []
+		let idToSlot: Map[I64, I32] = Map.New()
+		let data: List[F32] = []
+		let codes: List[U8] = []
+		let sq8Min: List[F32] = []
+		let sq8Scale: List[F32] = []
+		try DecodeSlots(var r, hdr, ids, deleted, isZero, metas, idToSlot, data, codes, sq8Min, sq8Scale)
+		let m = try r.ReadU32LE() as I64
+		let efC = try r.ReadU32LE() as I64
+		let efS = try r.ReadU32LE() as I64
+		let seed = try r.ReadU64LE()
+		let rngState = try r.ReadU64LE()
+		let entryPoint = try r.ReadI32LE()
+		let maxLevel = try r.ReadI32LE()
+		if m < 2 || m > 128 || efC < 1 || efC > 4096 || efS < 1 || efS > 4096 {
+			return .Err(VecError.New(.Corrupt, "invalid HNSW parameters in snapshot"))
+		}
+		let mMax0 = m * 2
+		if hdr.count == 0 {
+			if entryPoint != -1 || maxLevel != -1 {
+				return .Err(VecError.New(.Corrupt, "invalid empty HNSW entryPoint"))
+			}
+		} else {
+			if entryPoint < 0 || entryPoint as I64 >= hdr.count || maxLevel < 0 || maxLevel > HNSW_MAX_LEVEL {
+				return .Err(VecError.New(.Corrupt, "invalid HNSW entryPoint or maxLevel"))
+			}
+		}
+		let nodeLevel: List[I32] = []
+		let l0Deg: List[I32] = []
+		let l0Adj: List[I32] = []
+		let upperBase: List[I32] = []
+		let upperDeg: List[I32] = []
+		let upperAdj: List[I32] = []
+		var i: I64 = 0
+		for i < hdr.count {
+			let lvl = try r.ReadI32LE()
+			if lvl < 0 || lvl > maxLevel {
+				return .Err(VecError.New(.Corrupt, "invalid node level in snapshot"))
+			}
+			nodeLevel.Push(lvl)
+			let deg0 = try r.ReadU32LE() as I64
+			if deg0 < 0 || deg0 > mMax0 || deg0 > r.Rem() / 4 {
+				return .Err(VecError.New(.Corrupt, "invalid layer-0 degree in snapshot"))
+			}
+			l0Deg.Push(deg0 as I32)
+			var j: I64 = 0
+			for j < deg0 {
+				let nb = try r.ReadI32LE()
+				if nb < 0 || nb as I64 >= hdr.count {
+					return .Err(VecError.New(.Corrupt, "neighbor id out of range"))
+				}
+				l0Adj.Push(nb)
+				j += 1
+			}
+			for j < mMax0 {
+				l0Adj.Push(-1)
+				j += 1
+			}
+			if lvl > 0 {
+				upperBase.Push(upperDeg.Len() as I32)
+				var lc: I32 = 1
+				for lc <= lvl {
+					let deg = try r.ReadU32LE() as I64
+					if deg < 0 || deg > m || deg > r.Rem() / 4 {
+						return .Err(VecError.New(.Corrupt, "invalid upper-layer degree in snapshot"))
+					}
+					upperDeg.Push(deg as I32)
+					j = 0
+					for j < deg {
+						let nb = try r.ReadI32LE()
+						if nb < 0 || nb as I64 >= hdr.count {
+							return .Err(VecError.New(.Corrupt, "upper neighbor id out of range"))
+						}
+						upperAdj.Push(nb)
+						j += 1
+					}
+					for j < m {
+						upperAdj.Push(-1)
+						j += 1
+					}
+					lc += 1
+				}
+			} else {
+				upperBase.Push(-1)
+			}
+			i += 1
+		}
+		if r.Rem() != 0 {
+			return .Err(VecError.New(.Corrupt, "unexpected trailing bytes in snapshot"))
+		}
+		.Ok(HnswIndex{
+			dim: hdr.dim
+			metric: hdr.metric
+			m: m
+			mMax0: mMax0
+			efConstruction: efC
+			efSearch: efS
+			useSq8: hdr.useSq8
+			seed: seed
+			rngState: rngState
+			mL: 1.0 / math.Ln(m as F64)
+			limits: limits
+			ids: ids
+			deleted: deleted
+			isZero: isZero
+			metas: metas
+			idToSlot: idToSlot
+			liveCount: hdr.liveCount
+			data: data
+			codes: codes
+			sq8Min: sq8Min
+			sq8Scale: sq8Scale
+			entryPoint: entryPoint
+			maxLevel: maxLevel
+			nodeLevel: nodeLevel
+			l0Deg: l0Deg
+			l0Adj: l0Adj
+			upperBase: upperBase
+			upperDeg: upperDeg
+			upperAdj: upperAdj
+			scratch: HnswScratch.New()
+		})
+	}
+
+	/// Loads an `HnswIndex` from `path` using default `VecLimits`.
+	pub fun Load(path: String) -> HnswIndex ! VecError {
+		HnswIndex.LoadWithLimits(path, VecLimits{})
+	}
+}

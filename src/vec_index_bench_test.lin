@@ -1,0 +1,175 @@
+//! Benchmarks for `vec-index` (`@Bench` with `b.Keep`).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchRng(var s: U64) -> U64 {
+	s += 0x9e3779b97f4a7c15u64
+	var z = s
+	z = (z ^ z >> 30u64) * 0xbf58476d1ce4e5b9u64
+	z = (z ^ z >> 27u64) * 0x94d049bb133111ebu64
+	z ^ z >> 31u64
+}
+
+fun BenchVec(var s: U64, dim: I64) -> List[F32] {
+	let v = List[F32].WithCapacity(dim)
+	var i: I64 = 0
+	for i < dim {
+		let r = BenchRng(var s)
+		let f = (r >> 40u64) as F32 / 16777216.0 as F32 * 2.0 as F32 - 1.0 as F32
+		v.Push(f)
+		i += 1
+	}
+	v
+}
+
+@Bench
+fun BenchDot1536(b: ^testing.Bench) {
+	var rng: U64 = 101u64
+	let dim: I64 = 1536
+	let a = BenchVec(var rng, dim)
+	let c = BenchVec(var rng, dim)
+	let sa = a.AsSlice()
+	let sc = c.AsSlice()
+	b.SetBytes(dim * 4 * 2)
+	b.Iter(() => {
+		let d = DotF32(sa, sc)
+		b.Keep(d)
+	})
+}
+
+@Bench
+fun BenchFlatSearch10k_128D(b: ^testing.Bench) {
+	var rng: U64 = 202u64
+	let dim: I64 = 128
+	var idx = match FlatIndex.New(FlatOptions{ dim: dim; metric: .Cosine }) {
+		.Ok(v) => v
+		.Err(_) => panic "FlatIndex.New failed"
+	}
+	let empty: Map[String, String] = Map.New()
+	var i: I64 = 0
+	for i < 10000 {
+		let v = BenchVec(var rng, dim)
+		match idx.Insert(i, v.AsSlice(), empty) {
+			.Ok(_) => {}
+			.Err(_) => panic "FlatIndex.Insert failed"
+		}
+		i += 1
+	}
+	let queries: List[List[F32]] = []
+	i = 0
+	for i < 8 {
+		queries.Push(BenchVec(var rng, dim))
+		i += 1
+	}
+	let qi = box 0
+	b.Iter(() => {
+		let idxQ = *qi & 7
+		*qi = *qi + 1
+		let q = queries[idxQ].AsSlice()
+		let hits = match idx.Search(q, 10) {
+			.Ok(h) => h
+			.Err(_) => panic "FlatIndex.Search failed"
+		}
+		b.Keep(hits.Len())
+	})
+}
+
+@Bench
+fun BenchHnswSearch10k_128D(b: ^testing.Bench) {
+	var rng: U64 = 303u64
+	let dim: I64 = 128
+	let numCenters: I64 = 64
+	let centers = BenchVec(var rng, numCenters * dim)
+	var idx = match HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .Cosine
+		m: 16
+		efConstruction: 128
+		efSearch: 64
+		seed: 42u64
+	}) {
+		.Ok(v) => v
+		.Err(_) => panic "HnswIndex.New failed"
+	}
+	let empty: Map[String, String] = Map.New()
+	var i: I64 = 0
+	for i < 10000 {
+		let base = i % numCenters * dim
+		let v = List[F32].WithCapacity(dim)
+		var d: I64 = 0
+		for d < dim {
+			let r = BenchRng(var rng)
+			let noise = ((r >> 40u64) as F32 / 16777216.0 as F32 * 2.0 as F32 - 1.0 as F32) * 0.25 as F32
+			v.Push(centers[base + d] + noise)
+			d += 1
+		}
+		match idx.Insert(i, v.AsSlice(), empty) {
+			.Ok(_) => {}
+			.Err(_) => panic "HnswIndex.Insert failed"
+		}
+		i += 1
+	}
+	let queries: List[List[F32]] = []
+	i = 0
+	for i < 8 {
+		let base = i * 7 % numCenters * dim
+		let v = List[F32].WithCapacity(dim)
+		var d: I64 = 0
+		for d < dim {
+			let r = BenchRng(var rng)
+			let noise = ((r >> 40u64) as F32 / 16777216.0 as F32 * 2.0 as F32 - 1.0 as F32) * 0.25 as F32
+			v.Push(centers[base + d] + noise)
+			d += 1
+		}
+		queries.Push(v)
+		i += 1
+	}
+	let qi = box 0
+	b.Iter(() => {
+		let idxQ = *qi & 7
+		*qi = *qi + 1
+		let q = queries[idxQ].AsSlice()
+		let hits = match idx.Search(q, 10) {
+			.Ok(h) => h
+			.Err(_) => panic "HnswIndex.Search failed"
+		}
+		b.Keep(hits.Len())
+	})
+}
+
+@Bench
+fun BenchHnswInsert1k_128D(b: ^testing.Bench) {
+	var rng: U64 = 404u64
+	let dim: I64 = 128
+	let pool: List[List[F32]] = []
+	var i: I64 = 0
+	for i < 1000 {
+		pool.Push(BenchVec(var rng, dim))
+		i += 1
+	}
+	let empty: Map[String, String] = Map.New()
+	b.Iter(() => {
+		var idx = match HnswIndex.New(HnswOptions{
+			dim: dim
+			metric: .Cosine
+			m: 16
+			efConstruction: 64
+			efSearch: 32
+			seed: 42u64
+		}) {
+			.Ok(v) => v
+			.Err(_) => panic "HnswIndex.New failed"
+		}
+		var j: I64 = 0
+		for j < 1000 {
+			match idx.Insert(j, pool[j].AsSlice(), empty) {
+				.Ok(_) => {}
+				.Err(_) => panic "HnswIndex.Insert failed"
+			}
+			j += 1
+		}
+		b.Keep(idx.Len())
+	})
+}

@@ -1,0 +1,76 @@
+//! Structured error types for `vec-index`.
+
+/// Category of failure returned by vector index operations.
+pub enum VecErrorKind {
+	DimMismatch
+	InvalidVector
+	DuplicateId
+	NotFound
+	Corrupt
+	LimitExceeded
+	Io
+}
+
+def VecErrorKind: Eq, ToString {
+	pub fun Eq(self, other: VecErrorKind) -> Bool {
+		match self {
+			.DimMismatch => match other {
+				.DimMismatch => true
+				_ => false
+			}
+			.InvalidVector => match other {
+				.InvalidVector => true
+				_ => false
+			}
+			.DuplicateId => match other {
+				.DuplicateId => true
+				_ => false
+			}
+			.NotFound => match other {
+				.NotFound => true
+				_ => false
+			}
+			.Corrupt => match other {
+				.Corrupt => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.DimMismatch => "DimMismatch"
+			.InvalidVector => "InvalidVector"
+			.DuplicateId => "DuplicateId"
+			.NotFound => "NotFound"
+			.Corrupt => "Corrupt"
+			.LimitExceeded => "LimitExceeded"
+			.Io => "Io"
+		}
+	}
+}
+
+/// Structured error returned by `vec-index`.
+pub struct VecError {
+	pub kind: VecErrorKind
+	pub message: String
+}
+
+def VecError: ToString {
+	/// Constructs a new `VecError` with the given kind and message.
+	pub fun New(kind: VecErrorKind, message: String) -> VecError {
+		VecError{ kind: kind; message: message }
+	}
+
+	pub fun ToString(self) -> String {
+		"vec-index: " + self.kind.ToString() + ": " + self.message
+	}
+}

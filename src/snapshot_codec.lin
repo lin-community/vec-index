@@ -1,0 +1,148 @@
+//! CRC32-verified binary snapshot persistence for `FlatIndex` and `HnswIndex`.
+//!
+//! File format: `[magic:"LVEC"][ver:2 LE][crc32:4 LE][dim:4 LE][kind:1][metric:1][flags:1][rsv:1][count:4 LE][live:4 LE]...`
+//! Guarded by `BuildTarget.HAS_FS` so memory-only indexes stay portable to `wasm32`/`js`.
+//! Writes go to a sibling temp file -> `Sync()` -> `Close()` -> `fs.Rename()` (C13/Windows safe).
+//! Note (C17 / #ISSUE-065): On Linux `0.20.2`, `File.Sync()` calls `fflush` only (pure Lin, zero FFI).
+
+@file:When(BuildTarget.HAS_FS)
+
+import core.mem
+import core.math
+
+const SNAPSHOT_VER: U16 = 1u16
+const KIND_FLAT: U8 = 1u8
+const KIND_HNSW: U8 = 2u8
+const HEADER_LEN: I64 = 26
+
+fun F32ToU32Bits(v: F32) -> U32 {
+	unsafe mem.BitCast[U32, F32](v)
+}
+
+fun U32BitsToF32(b: U32) -> F32 {
+	unsafe mem.BitCast[F32, U32](b)
+}
+
+fun PutU16LE(dst: List[U8], v: U16) {
+	dst.Push((v & 0xFFu16) as U8)
+	dst.Push((v >> 8u16 & 0xFFu16) as U8)
+}
+
+fun PutU32LE(dst: List[U8], v: U32) {
+	dst.Push((v & 0xFFu32) as U8)
+	dst.Push((v >> 8u32 & 0xFFu32) as U8)
+	dst.Push((v >> 16u32 & 0xFFu32) as U8)
+	dst.Push((v >> 24u32 & 0xFFu32) as U8)
+}
+
+fun PutU64LE(dst: List[U8], v: U64) {
+	PutU32LE(dst, (v & 0xFFFFFFFFu64) as U32)
+	PutU32LE(dst, (v >> 32u64) as U32)
+}
+
+fun PutI32LE(dst: List[U8], v: I32) {
+	PutU32LE(dst, v as I64 as U32)
+}
+
+fun PutI64LE(dst: List[U8], v: I64) {
+	PutU64LE(dst, v as U64)
+}
+
+fun PutF32LE(dst: List[U8], v: F32) {
+	PutU32LE(dst, F32ToU32Bits(v))
+}
+
+fun PutStr(dst: List[U8], s: String) {
+	let bs = s.Bytes()
+	PutU32LE(dst, bs.Len() as U32)
+	var i: I64 = 0
+	let n = bs.Len()
+	for i < n {
+		dst.Push(bs[i])
+		i += 1
+	}
+}
+
+struct BufReader {
+	data: Slice[U8]
+	pos: I64
+}
+
+def BufReader {
+	fun Rem(self) -> I64 {
+		self.data.Len() - self.pos
+	}
+
+	fun ReadU8(var self) -> U8 ! VecError {
+		if self.Rem() < 1 { return .Err(VecError.New(.Corrupt, "unexpected EOF")) }
+		let v = self.data[self.pos]
+		self.pos += 1
+		.Ok(v)
+	}
+
+	fun ReadU16LE(var self) -> U16 ! VecError {
+		if self.Rem() < 2 { return .Err(VecError.New(.Corrupt, "unexpected EOF")) }
+		let p = self.pos
+		let v = self.data[p] as U16 | self.data[p + 1] as U16 << 8u16
+		self.pos += 2
+		.Ok(v)
+	}
+
+	fun ReadU32LE(var self) -> U32 ! VecError {
+		if self.Rem() < 4 { return .Err(VecError.New(.Corrupt, "unexpected EOF")) }
+		let p = self.pos
+		let v = self.data[p] as U32 | self.data[p + 1] as U32 << 8u32 | self.data[p + 2] as U32 << 16u32 | self.data[p + 3] as U32 << 24u32
+		self.pos += 4
+		.Ok(v)
+	}
+
+	fun ReadU64LE(var self) -> U64 ! VecError {
+		let lo = try self.ReadU32LE()
+		let hi = try self.ReadU32LE()
+		.Ok(lo as U64 | hi as U64 << 32u64)
+	}
+
+	fun ReadI32LE(var self) -> I32 ! VecError {
+		let u = try self.ReadU32LE()
+		.Ok(u as I32)
+	}
+
+	fun ReadI64LE(var self) -> I64 ! VecError {
+		let u = try self.ReadU64LE()
+		.Ok(u as I64)
+	}
+
+	fun ReadF32LE(var self) -> F32 ! VecError {
+		let u = try self.ReadU32LE()
+		let f = U32BitsToF32(u)
+		if !math.IsFinite(f as F64) {
+			return .Err(VecError.New(.Corrupt, "snapshot contains non-finite float"))
+		}
+		.Ok(f)
+	}
+
+	fun ReadStr(var self) -> String ! VecError {
+		let n = try self.ReadU32LE() as I64
+		if n < 0 || n > self.Rem() {
+			return .Err(VecError.New(.Corrupt, "string length out of bounds"))
+		}
+		let s = String.FromBytes(self.data[self.pos..self.pos + n])
+		self.pos += n
+		.Ok(s)
+	}
+}
+
+fun MetricToU8(m: Metric) -> U8 {
+	match m {
+		.Cosine => 0u8
+		.L2 => 1u8
+		.Dot => 2u8
+	}
+}
+
+fun U8ToMetric(b: U8) -> Metric ! VecError {
+	if b == 0u8 { return .Ok(.Cosine) }
+	if b == 1u8 { return .Ok(.L2) }
+	if b == 2u8 { return .Ok(.Dot) }
+	.Err(VecError.New(.Corrupt, "unknown metric code"))
+}

@@ -1,0 +1,201 @@
+//! Exact brute-force vector index (`FlatIndex`) with optional SQ8 quantization.
+
+/// Exact brute-force nearest-neighbor index supporting F32 and SQ8 storage.
+pub struct FlatIndex {
+	dim: I64
+	metric: Metric
+	useSq8: Bool
+	limits: VecLimits
+	ids: List[I64]
+	deleted: List[Bool]
+	isZero: List[Bool]
+	metas: List[Map[String, String]]
+	idToSlot: Map[I64, I32]
+	liveCount: I64
+	data: List[F32]
+	codes: List[U8]
+	sq8Min: List[F32]
+	sq8Scale: List[F32]
+}
+
+def FlatIndex {
+	/// Creates an empty `FlatIndex` validated against `opts.limits`.
+	pub fun New(opts: FlatOptions) -> FlatIndex ! VecError {
+		try ValidateDimAndLimits(opts.dim, opts.limits)
+		.Ok(FlatIndex{
+			dim: opts.dim
+			metric: opts.metric
+			useSq8: opts.useSq8
+			limits: opts.limits
+			ids: []
+			deleted: []
+			isZero: []
+			metas: []
+			idToSlot: Map.New()
+			liveCount: 0
+			data: []
+			codes: []
+			sq8Min: []
+			sq8Scale: []
+		})
+	}
+
+	/// Returns the number of live (non-deleted) vectors in the index.
+	pub fun Len(self) -> I64 {
+		self.liveCount
+	}
+
+	/// Returns the total number of allocated slots (including tombstones).
+	pub fun SlotCount(self) -> I64 {
+		self.ids.Len()
+	}
+
+	/// Returns the vector dimensionality.
+	pub fun Dim(self) -> I64 {
+		self.dim
+	}
+
+	/// Returns the distance metric.
+	pub fun MetricKind(self) -> Metric {
+		self.metric
+	}
+
+	/// Returns true if SQ8 scalar quantization is enabled.
+	pub fun IsSq8(self) -> Bool {
+		self.useSq8
+	}
+
+	/// Inserts a vector with `id` and metadata into the index.
+	pub fun Insert(var self, id: I64, vec: Slice[F32], meta: Map[String, String]) -> Unit ! VecError {
+		let vcode = ValidateVectorCode(vec, self.dim)
+		if vcode == 1 {
+			return .Err(VecError.New(.DimMismatch, "vector length does not match index dim"))
+		}
+		if vcode == 2 {
+			return .Err(VecError.New(.InvalidVector, "vector contains NaN or Inf"))
+		}
+		match self.idToSlot.Get(id) {
+			.Some(existing) => {
+				if !self.deleted[existing as I64] {
+					return .Err(VecError.New(.DuplicateId, "vector id already exists"))
+				}
+			}
+			.None => {}
+		}
+		if self.ids.Len() >= self.limits.maxVectors {
+			return .Err(VecError.New(.LimitExceeded, "index reached maxVectors limit"))
+		}
+		let slot = self.ids.Len() as I32
+		var zeroFlag = false
+		var srcToStore = vec
+		let normBuf = List[F32].WithCapacity(self.dim)
+		if self.metric == .Cosine {
+			zeroFlag = NormalizeAppend(vec, normBuf, self.dim)
+			srcToStore = normBuf.AsSlice()
+		}
+		if self.useSq8 {
+			let pair = Sq8EncodeAppend(srcToStore, self.codes, self.dim)
+			self.sq8Min.Push(pair.0)
+			self.sq8Scale.Push(pair.1)
+		} else {
+			self.data.Reserve(self.dim)
+			var i: I64 = 0
+			for i < self.dim {
+				self.data.Push(srcToStore[i])
+				i += 1
+			}
+		}
+		self.ids.Push(id)
+		self.deleted.Push(false)
+		self.isZero.Push(zeroFlag)
+		self.metas.Push(CloneMeta(meta))
+		self.idToSlot.Set(id, slot)
+		self.liveCount += 1
+		.Ok(.())
+	}
+
+	/// Logically deletes `id` (tombstone). Returns `true` if a live vector was removed.
+	pub fun Delete(var self, id: I64) -> Bool {
+		match self.idToSlot.Get(id) {
+			.Some(slot) => {
+				let idx = slot as I64
+				if self.deleted[idx] { return false }
+				self.deleted[idx] = true
+				self.liveCount -= 1
+				true
+			}
+			.None => false
+		}
+	}
+
+	/// Computes exact distance from normalized/raw `qSlice` to `slot`.
+	fun DistSlot(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, slot: I64, dataSlice: Slice[F32], codeSlice: Slice[U8]) -> F32 {
+		let base = slot * self.dim
+		match self.metric {
+			.Cosine => {
+				if qZero || self.isZero[slot] { return 1.0 as F32 }
+				let dot = if self.useSq8 { DotSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot], qSum) } else { DotF32At(qSlice, 0, dataSlice, base, self.dim) }
+				1.0 as F32 - dot
+			}
+			.L2 => {
+				if self.useSq8 {
+					L2SqSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot])
+				} else {
+					L2SqF32At(qSlice, 0, dataSlice, base, self.dim)
+				}
+			}
+			.Dot => {
+				let dot = if self.useSq8 { DotSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot], qSum) } else { DotF32At(qSlice, 0, dataSlice, base, self.dim) }
+				0.0 as F32 - dot
+			}
+		}
+	}
+
+	/// Searches for the `k` nearest live vectors matching `filter` (read-only and race-safe).
+	pub fun SearchFiltered(self, query: Slice[F32], k: I64, filter: Map[String, String]) -> List[SearchHit] ! VecError {
+		let vcode = ValidateVectorCode(query, self.dim)
+		if vcode == 1 {
+			return .Err(VecError.New(.DimMismatch, "query length does not match index dim"))
+		}
+		if vcode == 2 {
+			return .Err(VecError.New(.InvalidVector, "query contains NaN or Inf"))
+		}
+		if k <= 0 || self.liveCount == 0 { return .Ok([]) }
+		let cap = if k < self.liveCount { k } else { self.liveCount }
+		var qSlice = query
+		var qZero = false
+		let normBuf = List[F32].WithCapacity(self.dim)
+		if self.metric == .Cosine {
+			qZero = NormalizeAppend(query, normBuf, self.dim)
+			qSlice = normBuf.AsSlice()
+		}
+		let qSum = if self.useSq8 { SumF32(qSlice) } else { 0.0 as F32 }
+		let dataSlice = self.data.AsSlice()
+		let codeSlice = self.codes.AsSlice()
+		let hasFilter = filter.Len() > 0
+		var heap = DistMaxHeap.WithCapacity(cap)
+		let n = self.ids.Len()
+		var i: I64 = 0
+		for i < n {
+			if !self.deleted[i] {
+				if !hasFilter || MatchesFilter(self.metas[i], filter) {
+					let d = self.DistSlot(qSlice, qZero, qSum, i, dataSlice, codeSlice)
+					if heap.Len() < cap {
+						heap.Push(d, i as I32)
+					} else if d < heap.PeekDist() {
+						_ = heap.Pop()
+						heap.Push(d, i as I32)
+					}
+				}
+			}
+			i += 1
+		}
+		.Ok(DrainHeapToHits(var heap, self.ids, self.metas))
+	}
+
+	/// Searches for the `k` nearest live vectors (read-only and race-safe).
+	pub fun Search(self, query: Slice[F32], k: I64) -> List[SearchHit] ! VecError {
+		let empty: Map[String, String] = Map.New()
+		self.SearchFiltered(query, k, empty)
+	}
+}

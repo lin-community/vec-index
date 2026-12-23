@@ -1,0 +1,510 @@
+//! Flat-Arena HNSW approximate nearest-neighbor index (`HnswIndex`).
+//!
+//! All adjacency lists live in four flat `List[I32]` pools (no `^Node` pointer graph).
+//! `Search` and `SearchFiltered` live in `hnsw_search.lin` and never mutate `self`.
+
+import core.math
+
+const HNSW_MAX_LEVEL: I32 = 16
+
+/// Approximate nearest-neighbor HNSW index backed by a flat `List[I32]` adjacency arena.
+pub struct HnswIndex {
+	dim: I64
+	metric: Metric
+	m: I64
+	mMax0: I64
+	efConstruction: I64
+	efSearch: I64
+	useSq8: Bool
+	seed: U64
+	rngState: U64
+	mL: F64
+	limits: VecLimits
+	// Vector & metadata arena
+	ids: List[I64]
+	deleted: List[Bool]
+	isZero: List[Bool]
+	metas: List[Map[String, String]]
+	idToSlot: Map[I64, I32]
+	liveCount: I64
+	data: List[F32]
+	codes: List[U8]
+	sq8Min: List[F32]
+	sq8Scale: List[F32]
+	// Flat HNSW graph arena (zero pointer graph)
+	entryPoint: I32
+	maxLevel: I32
+	nodeLevel: List[I32]
+	l0Deg: List[I32]
+	l0Adj: List[I32]
+	upperBase: List[I32]
+	upperDeg: List[I32]
+	upperAdj: List[I32]
+	// Scratch buffers used exclusively by mutable Insert (never touched by Search)
+	scratch: HnswScratch
+}
+
+def HnswIndex {
+	/// Creates an empty `HnswIndex` validated against `opts.limits`.
+	pub fun New(opts: HnswOptions) -> HnswIndex ! VecError {
+		try ValidateDimAndLimits(opts.dim, opts.limits)
+		var m = opts.m
+		if m < 2 {
+			m = 2
+		}
+		if m > 128 {
+			m = 128
+		}
+		var efC = opts.efConstruction
+		if efC < m {
+			efC = m
+		}
+		if efC > 4096 {
+			efC = 4096
+		}
+		var efS = opts.efSearch
+		if efS < 1 {
+			efS = 1
+		}
+		if efS > 4096 {
+			efS = 4096
+		}
+		let mL = 1.0 / math.Ln(m as F64)
+		.Ok(HnswIndex{
+			dim: opts.dim
+			metric: opts.metric
+			m: m
+			mMax0: m * 2
+			efConstruction: efC
+			efSearch: efS
+			useSq8: opts.useSq8
+			seed: opts.seed
+			rngState: opts.seed
+			mL: mL
+			limits: opts.limits
+			ids: []
+			deleted: []
+			isZero: []
+			metas: []
+			idToSlot: Map.New()
+			liveCount: 0
+			data: []
+			codes: []
+			sq8Min: []
+			sq8Scale: []
+			entryPoint: -1
+			maxLevel: -1
+			nodeLevel: []
+			l0Deg: []
+			l0Adj: []
+			upperBase: []
+			upperDeg: []
+			upperAdj: []
+			scratch: HnswScratch.New()
+		})
+	}
+
+	/// Returns the number of live (non-deleted) vectors.
+	pub fun Len(self) -> I64 {
+		self.liveCount
+	}
+
+	/// Returns the total number of allocated slots (including tombstones).
+	pub fun SlotCount(self) -> I64 {
+		self.ids.Len()
+	}
+
+	/// Returns the vector dimensionality.
+	pub fun Dim(self) -> I64 {
+		self.dim
+	}
+
+	/// Returns the distance metric.
+	pub fun MetricKind(self) -> Metric {
+		self.metric
+	}
+
+	/// Returns true if SQ8 scalar quantization is enabled.
+	pub fun IsSq8(self) -> Bool {
+		self.useSq8
+	}
+
+	/// Samples a node level using the deterministic SplitMix64 stream.
+	fun SampleLevel(var self) -> I32 {
+		let r = SplitMix64Next(var self.rngState)
+		let u = (r >> 11u64) as F64 / 9007199254740992.0
+		let clamped = if u < 1e-12 { 1e-12 } else { u }
+		var lvl = (-math.Ln(clamped) * self.mL) as I32
+		if lvl < 0 {
+			lvl = 0
+		}
+		if lvl > HNSW_MAX_LEVEL {
+			lvl = HNSW_MAX_LEVEL
+		}
+		lvl
+	}
+
+	fun DistQuerySlot(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, slot: I64, dataSlice: Slice[F32], codeSlice: Slice[U8]) -> F32 {
+		let base = slot * self.dim
+		match self.metric {
+			.Cosine => {
+				if qZero || self.isZero[slot] { return 1.0 as F32 }
+				let dot = if self.useSq8 { DotSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot], qSum) } else { DotF32At(qSlice, 0, dataSlice, base, self.dim) }
+				1.0 as F32 - dot
+			}
+			.L2 => {
+				if self.useSq8 {
+					L2SqSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot])
+				} else {
+					L2SqF32At(qSlice, 0, dataSlice, base, self.dim)
+				}
+			}
+			.Dot => {
+				let dot = if self.useSq8 { DotSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot], qSum) } else { DotF32At(qSlice, 0, dataSlice, base, self.dim) }
+				0.0 as F32 - dot
+			}
+		}
+	}
+
+	fun DistSlots(self, a: I64, b: I64, dataSlice: Slice[F32], codeSlice: Slice[U8]) -> F32 {
+		let aOff = a * self.dim
+		let bOff = b * self.dim
+		match self.metric {
+			.Cosine => {
+				if self.isZero[a] || self.isZero[b] { return 1.0 as F32 }
+				let dot = if self.useSq8 { DotSq8PairAt(codeSlice, aOff, self.sq8Min[a], self.sq8Scale[a], bOff, self.sq8Min[b], self.sq8Scale[b], self.dim) } else { DotF32At(dataSlice, aOff, dataSlice, bOff, self.dim) }
+				1.0 as F32 - dot
+			}
+			.L2 => {
+				if self.useSq8 {
+					L2SqSq8PairAt(codeSlice, aOff, self.sq8Min[a], self.sq8Scale[a], bOff, self.sq8Min[b], self.sq8Scale[b], self.dim)
+				} else {
+					L2SqF32At(dataSlice, aOff, dataSlice, bOff, self.dim)
+				}
+			}
+			.Dot => {
+				let dot = if self.useSq8 { DotSq8PairAt(codeSlice, aOff, self.sq8Min[a], self.sq8Scale[a], bOff, self.sq8Min[b], self.sq8Scale[b], self.dim) } else { DotF32At(dataSlice, aOff, dataSlice, bOff, self.dim) }
+				0.0 as F32 - dot
+			}
+		}
+	}
+
+	fun NeighborOffset(self, node: I32, layer: I32) -> I64 {
+		if layer == 0 {
+			node as I64 * self.mMax0
+		} else {
+			(self.upperBase[node as I64] as I64 + (layer - 1) as I64) * self.m
+		}
+	}
+
+	fun NeighborDeg(self, node: I32, layer: I32) -> I64 {
+		if layer == 0 {
+			self.l0Deg[node as I64] as I64
+		} else {
+			self.upperDeg[self.upperBase[node as I64] as I64 + (layer - 1) as I64] as I64
+		}
+	}
+
+	fun NeighborAt(self, node: I32, layer: I32, idx: I64) -> I32 {
+		if layer == 0 {
+			self.l0Adj[node as I64 * self.mMax0 + idx]
+		} else {
+			self.upperAdj[(self.upperBase[node as I64] as I64 + (layer - 1) as I64) * self.m + idx]
+		}
+	}
+
+	fun SetNeighbors(var self, node: I32, layer: I32, nbs: List[I32]) {
+		let cnt = nbs.Len()
+		if layer == 0 {
+			let base = node as I64 * self.mMax0
+			var i: I64 = 0
+			for i < cnt {
+				self.l0Adj[base + i] = nbs[i]
+				i += 1
+			}
+			self.l0Deg[node as I64] = cnt as I32
+		} else {
+			let slot = self.upperBase[node as I64] as I64 + (layer - 1) as I64
+			let base = slot * self.m
+			var i: I64 = 0
+			for i < cnt {
+				self.upperAdj[base + i] = nbs[i]
+				i += 1
+			}
+			self.upperDeg[slot] = cnt as I32
+		}
+	}
+
+	/// Runs layer beam search using `self.scratch` (zero per-call heap/visited allocations).
+	fun SearchLayerInsert(var self, qSlice: Slice[F32], qZero: Bool, qSum: F32, entry: I32, entryDist: F32, ef: I64, layer: I32, dataSlice: Slice[F32], codeSlice: Slice[U8]) {
+		self.scratch.vis.Prepare(self.ids.Len())
+		_ = self.scratch.vis.Insert(entry)
+		self.scratch.cands.Clear()
+		self.scratch.res.Clear()
+		self.scratch.cands.Push(entryDist, entry)
+		self.scratch.res.Push(entryDist, entry)
+		for !self.scratch.cands.IsEmpty() {
+			let cur = self.scratch.cands.Pop()
+			let curDist = cur.0
+			let curId = cur.1
+			if self.scratch.res.Len() >= ef && curDist > self.scratch.res.PeekDist() {
+				break
+			}
+			let deg = self.NeighborDeg(curId, layer)
+			let base = self.NeighborOffset(curId, layer)
+			var i: I64 = 0
+			for i < deg {
+				let nb = if layer == 0 { self.l0Adj[base + i] } else { self.upperAdj[base + i] }
+				if self.scratch.vis.Insert(nb) {
+					let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, codeSlice)
+					if self.scratch.res.Len() < ef || d < self.scratch.res.PeekDist() {
+						self.scratch.cands.Push(d, nb)
+						self.scratch.res.Push(d, nb)
+						if self.scratch.res.Len() > ef {
+							_ = self.scratch.res.Pop()
+						}
+					}
+				}
+				i += 1
+			}
+		}
+	}
+
+	/// Algorithm 4 neighbor selection on pre-sorted ascending `(candDists, candIds)`.
+	/// Writes chosen IDs into `outIds` (and distances into `outDists` when `saveDists` is true).
+	fun SelectHeuristicSorted(self, candDists: List[F32], candIds: List[I32], maxConn: I64, outIds: List[I32], outDists: List[F32], saveDists: Bool, discarded: List[I32], discardedDists: List[F32], dataSlice: Slice[F32], codeSlice: Slice[U8]) {
+		outIds.Clear()
+		if saveDists {
+			outDists.Clear()
+		}
+		discarded.Clear()
+		if saveDists {
+			discardedDists.Clear()
+		}
+		let n = candIds.Len()
+		var i: I64 = 0
+		for i < n && outIds.Len() < maxConn {
+			let eId = candIds[i]
+			let eDist = candDists[i]
+			var keep = true
+			var j: I64 = 0
+			let sLen = outIds.Len()
+			for j < sLen {
+				let rId = outIds[j]
+				let dER = self.DistSlots(eId as I64, rId as I64, dataSlice, codeSlice)
+				if dER < eDist {
+					keep = false
+					break
+				}
+				j += 1
+			}
+			if keep {
+				outIds.Push(eId)
+				if saveDists {
+					outDists.Push(eDist)
+				}
+			} else {
+				discarded.Push(eId)
+				if saveDists {
+					discardedDists.Push(eDist)
+				}
+			}
+			i += 1
+		}
+		var dIdx: I64 = 0
+		let dLen = discarded.Len()
+		for outIds.Len() < maxConn && dIdx < dLen {
+			outIds.Push(discarded[dIdx])
+			if saveDists {
+				outDists.Push(discardedDists[dIdx])
+			}
+			dIdx += 1
+		}
+	}
+
+	/// Inserts a vector with `id` and metadata into the HNSW graph.
+	pub fun Insert(var self, id: I64, vec: Slice[F32], meta: Map[String, String]) -> Unit ! VecError {
+		let vcode = ValidateVectorCode(vec, self.dim)
+		if vcode == 1 {
+			return .Err(VecError.New(.DimMismatch, "vector length does not match index dim"))
+		}
+		if vcode == 2 {
+			return .Err(VecError.New(.InvalidVector, "vector contains NaN or Inf"))
+		}
+		match self.idToSlot.Get(id) {
+			.Some(existing) => {
+				if !self.deleted[existing as I64] {
+					return .Err(VecError.New(.DuplicateId, "vector id already exists"))
+				}
+			}
+			.None => {}
+		}
+		if self.ids.Len() >= self.limits.maxVectors {
+			return .Err(VecError.New(.LimitExceeded, "index reached maxVectors limit"))
+		}
+		let slot = self.ids.Len() as I32
+		var zeroFlag = false
+		var srcToStore = vec
+		self.scratch.normBuf.Clear()
+		if self.metric == .Cosine {
+			zeroFlag = NormalizeAppend(vec, self.scratch.normBuf, self.dim)
+			srcToStore = self.scratch.normBuf.AsSlice()
+		}
+		let qSum = if self.useSq8 { SumF32(srcToStore) } else { 0.0 as F32 }
+		if self.useSq8 {
+			let pair = Sq8EncodeAppend(srcToStore, self.codes, self.dim)
+			self.sq8Min.Push(pair.0)
+			self.sq8Scale.Push(pair.1)
+		} else {
+			self.data.Reserve(self.dim)
+			var i: I64 = 0
+			for i < self.dim {
+				self.data.Push(srcToStore[i])
+				i += 1
+			}
+		}
+		self.ids.Push(id)
+		self.deleted.Push(false)
+		self.isZero.Push(zeroFlag)
+		self.metas.Push(CloneMeta(meta))
+		self.idToSlot.Set(id, slot)
+		self.liveCount += 1
+
+		let level = self.SampleLevel()
+		self.nodeLevel.Push(level)
+		self.l0Deg.Push(0)
+		self.l0Adj.Reserve(self.mMax0)
+		var li: I64 = 0
+		for li < self.mMax0 {
+			self.l0Adj.Push(-1)
+			li += 1
+		}
+		if level > 0 {
+			let base = self.upperDeg.Len() as I32
+			self.upperBase.Push(base)
+			let lvlCount = level as I64
+			self.upperDeg.Reserve(lvlCount)
+			self.upperAdj.Reserve(lvlCount * self.m)
+			li = 0
+			for li < lvlCount {
+				self.upperDeg.Push(0)
+				var mi: I64 = 0
+				for mi < self.m {
+					self.upperAdj.Push(-1)
+					mi += 1
+				}
+				li += 1
+			}
+		} else {
+			self.upperBase.Push(-1)
+		}
+
+		if self.entryPoint < 0 {
+			self.entryPoint = slot
+			self.maxLevel = level
+			return .Ok(.())
+		}
+
+		let dataSlice = self.data.AsSlice()
+		let codeSlice = self.codes.AsSlice()
+		var curr = self.entryPoint
+		var currDist = self.DistQuerySlot(srcToStore, zeroFlag, qSum, curr as I64, dataSlice, codeSlice)
+
+		var lc = self.maxLevel
+		for lc > level {
+			let step = self.GreedyLayer(srcToStore, zeroFlag, qSum, curr, currDist, lc, dataSlice, codeSlice)
+			curr = step.0
+			currDist = step.1
+			lc -= 1
+		}
+
+		let topLink = if level < self.maxLevel { level } else { self.maxLevel }
+		lc = topLink
+		for lc >= 0 {
+			self.SearchLayerInsert(srcToStore, zeroFlag, qSum, curr, currDist, self.efConstruction, lc, dataSlice, codeSlice)
+			// Pop max-heap backwards directly into ascending order (eliminates SortPairsAsc).
+			let rLen = self.scratch.res.Len()
+			self.scratch.candDists.Clear()
+			self.scratch.candIds.Clear()
+			var ri: I64 = 0
+			for ri < rLen {
+				self.scratch.candDists.Push(0.0 as F32)
+				self.scratch.candIds.Push(0)
+				ri += 1
+			}
+			ri = rLen - 1
+			for ri >= 0 {
+				let p = self.scratch.res.Pop()
+				self.scratch.candDists[ri] = p.0
+				self.scratch.candIds[ri] = p.1
+				ri -= 1
+			}
+			let mMax = if lc == 0 { self.mMax0 } else { self.m }
+			// HNSW Algorithm 1: forward selection picks up to `M` neighbors; reverse edges fill up to `mMax`.
+			self.SelectHeuristicSorted(self.scratch.candDists, self.scratch.candIds, self.m, self.scratch.selected, self.scratch.selectedDists, true, self.scratch.discarded, self.scratch.discardedDists, dataSlice, codeSlice)
+			self.SetNeighbors(slot, lc, self.scratch.selected)
+			var bestNext = curr
+			var bestNextDist = currDist
+			var si: I64 = 0
+			let sLen = self.scratch.selected.Len()
+			for si < sLen {
+				let nb = self.scratch.selected[si]
+				let dSlotNb = self.scratch.selectedDists[si]
+				if dSlotNb < bestNextDist {
+					bestNext = nb
+					bestNextDist = dSlotNb
+				}
+				let deg = self.NeighborDeg(nb, lc)
+				if deg < mMax {
+					if lc == 0 {
+						self.l0Adj[nb as I64 * self.mMax0 + deg] = slot
+						self.l0Deg[nb as I64] = (deg + 1) as I32
+					} else {
+						let uSlot = self.upperBase[nb as I64] as I64 + (lc - 1) as I64
+						self.upperAdj[uSlot * self.m + deg] = slot
+						self.upperDeg[uSlot] = (deg + 1) as I32
+					}
+				} else {
+					self.scratch.nbDists.Clear()
+					self.scratch.nbIds.Clear()
+					var bi: I64 = 0
+					for bi < deg {
+						let other = self.NeighborAt(nb, lc, bi)
+						self.scratch.nbIds.Push(other)
+						self.scratch.nbDists.Push(self.DistSlots(nb as I64, other as I64, dataSlice, codeSlice))
+						bi += 1
+					}
+					self.scratch.nbIds.Push(slot)
+					self.scratch.nbDists.Push(dSlotNb)
+					SortPairsAsc(self.scratch.nbDists, self.scratch.nbIds)
+					self.SelectHeuristicSorted(self.scratch.nbDists, self.scratch.nbIds, mMax, self.scratch.candIds, self.scratch.candDists, false, self.scratch.discarded, self.scratch.discardedDists, dataSlice, codeSlice)
+					self.SetNeighbors(nb, lc, self.scratch.candIds)
+				}
+				si += 1
+			}
+			curr = bestNext
+			currDist = bestNextDist
+			lc -= 1
+		}
+
+		if level > self.maxLevel {
+			self.entryPoint = slot
+			self.maxLevel = level
+		}
+		.Ok(.())
+	}
+
+	/// Logically deletes `id` (tombstone). Returns `true` if a live vector was removed.
+	pub fun Delete(var self, id: I64) -> Bool {
+		match self.idToSlot.Get(id) {
+			.Some(slot) => {
+				let idx = slot as I64
+				if self.deleted[idx] { return false }
+				self.deleted[idx] = true
+				self.liveCount -= 1
+				true
+			}
+			.None => false
+		}
+	}
+}

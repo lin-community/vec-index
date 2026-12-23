@@ -1,0 +1,105 @@
+//! Public configuration, metric, and search result types for `vec-index`.
+
+/// Distance / similarity metric used by an index.
+///
+/// Search results are always ordered ascending (smaller `SearchHit.score` is closer):
+/// - `Cosine`: cosine distance `1.0 - dot(a, b) / (||a|| * ||b||)` in `[0.0, 2.0]` (zero vectors return `1.0`).
+/// - `L2`: squared Euclidean distance `sum((a[i] - b[i])^2) >= 0.0` (avoids `Sqrt` in hot loops).
+/// - `Dot`: negative inner product `-dot(a, b)`.
+pub enum Metric {
+	Cosine
+	L2
+	Dot
+}
+
+def Metric: Eq, ToString {
+	pub fun Eq(self, other: Metric) -> Bool {
+		match self {
+			.Cosine => match other {
+				.Cosine => true
+				_ => false
+			}
+			.L2 => match other {
+				.L2 => true
+				_ => false
+			}
+			.Dot => match other {
+				.Dot => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Cosine => "Cosine"
+			.L2 => "L2"
+			.Dot => "Dot"
+		}
+	}
+}
+
+/// Hard resource budgets enforced before allocation.
+pub struct VecLimits {
+	pub maxDim: I64 = 4096
+	pub maxVectors: I64 = 1000000
+}
+
+/// Configuration for `FlatIndex`.
+pub struct FlatOptions {
+	pub dim: I64
+	pub metric: Metric = .Cosine
+	pub useSq8: Bool = false
+	pub limits: VecLimits = VecLimits{}
+}
+
+/// Configuration for `HnswIndex`.
+pub struct HnswOptions {
+	pub dim: I64
+	pub metric: Metric = .Cosine
+	pub m: I64 = 16
+	pub efConstruction: I64 = 128
+	pub efSearch: I64 = 64
+	pub useSq8: Bool = false
+	pub seed: U64 = 42
+	pub limits: VecLimits = VecLimits{}
+}
+
+/// A single nearest-neighbor result returned by `Search` / `SearchFiltered`.
+pub struct SearchHit {
+	pub id: I64
+	pub score: F32
+	pub meta: Map[String, String]
+}
+
+fun ValidateDimAndLimits(dim: I64, limits: VecLimits) -> Unit ! VecError {
+	if limits.maxDim <= 0 || limits.maxVectors <= 0 {
+		return .Err(VecError.New(.LimitExceeded, "limits must be positive"))
+	}
+	if dim <= 0 { return .Err(VecError.New(.DimMismatch, "dim must be positive")) }
+	if dim > limits.maxDim {
+		return .Err(VecError.New(.LimitExceeded, "dim exceeds maxDim"))
+	}
+	.Ok(.())
+}
+
+fun CloneMeta(src: Map[String, String]) -> Map[String, String] {
+	let dst: Map[String, String] = Map.New()
+	for k, v in src {
+		dst.Set(k, v)
+	}
+	dst
+}
+
+fun MatchesFilter(meta: Map[String, String], filter: Map[String, String]) -> Bool {
+	if filter.Len() == 0 { return true }
+	for k, want in filter {
+		match meta.Get(k) {
+			.Some(got) => {
+				if got != want { return false }
+			}
+			.None => return false
+		}
+	}
+	true
+}
