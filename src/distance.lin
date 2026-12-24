@@ -66,19 +66,36 @@ fun DotF32AtScalar(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64)
 	sum
 }
 
-/// 128-bit `core.simd.F32x4` dot product kernel (zero `unsafe`).
+/// 128-bit `core.simd.F32x4.Load` dot product kernel (4-way unrolled, bounds-checked before unsafe).
 @NoGC
 fun DotF32AtSimd4(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
-	var acc = simd.F32x4.Zero()
-	var i: I64 = 0
-	let limit = dim - (dim & 3)
-	for i < limit {
-		let va = simd.F32x4.New(a[aOff + i], a[aOff + i + 1], a[aOff + i + 2], a[aOff + i + 3])
-		let vb = simd.F32x4.New(b[bOff + i], b[bOff + i + 1], b[bOff + i + 2], b[bOff + i + 3])
-		acc = va.Fma(vb, acc)
-		i += 4
+	if dim <= 0 || aOff < 0 || bOff < 0 || aOff + dim > a.Len() || bOff + dim > b.Len() {
+		return DotF32AtScalar(a, aOff, b, bOff, dim)
 	}
-	var sum = acc.Sum()
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var acc2 = simd.F32x4.Zero()
+	var acc3 = simd.F32x4.Zero()
+	var i: I64 = 0
+	// SAFETY: checked aOff >= 0, bOff >= 0, aOff + dim <= a.Len(), bOff + dim <= b.Len().
+	fixed (a, b) {
+		unsafe {
+			let pa = a.AsPtr() + aOff
+			let pb = b.AsPtr() + bOff
+			for i + 16 <= dim {
+				acc0 = simd.F32x4.Load(pa + i).Fma(simd.F32x4.Load(pb + i), acc0)
+				acc1 = simd.F32x4.Load(pa + i + 4).Fma(simd.F32x4.Load(pb + i + 4), acc1)
+				acc2 = simd.F32x4.Load(pa + i + 8).Fma(simd.F32x4.Load(pb + i + 8), acc2)
+				acc3 = simd.F32x4.Load(pa + i + 12).Fma(simd.F32x4.Load(pb + i + 12), acc3)
+				i += 16
+			}
+			for i + 4 <= dim {
+				acc0 = simd.F32x4.Load(pa + i).Fma(simd.F32x4.Load(pb + i), acc0)
+				i += 4
+			}
+		}
+	}
+	var sum = acc0.Add(acc1).Add(acc2.Add(acc3)).Sum()
 	for i < dim {
 		sum += a[aOff + i] * b[bOff + i]
 		i += 1
@@ -175,20 +192,41 @@ fun L2SqF32AtScalar(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64
 	sum
 }
 
-/// 128-bit `core.simd.F32x4` squared L2 distance kernel (zero `unsafe`).
+/// 128-bit `core.simd.F32x4.Load` squared L2 distance kernel (4-way unrolled, bounds-checked).
 @NoGC
 fun L2SqF32AtSimd4(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
-	var acc = simd.F32x4.Zero()
-	var i: I64 = 0
-	let limit = dim - (dim & 3)
-	for i < limit {
-		let va = simd.F32x4.New(a[aOff + i], a[aOff + i + 1], a[aOff + i + 2], a[aOff + i + 3])
-		let vb = simd.F32x4.New(b[bOff + i], b[bOff + i + 1], b[bOff + i + 2], b[bOff + i + 3])
-		let diff = va.Sub(vb)
-		acc = diff.Fma(diff, acc)
-		i += 4
+	if dim <= 0 || aOff < 0 || bOff < 0 || aOff + dim > a.Len() || bOff + dim > b.Len() {
+		return L2SqF32AtScalar(a, aOff, b, bOff, dim)
 	}
-	var sum = acc.Sum()
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var acc2 = simd.F32x4.Zero()
+	var acc3 = simd.F32x4.Zero()
+	var i: I64 = 0
+	// SAFETY: checked aOff >= 0, bOff >= 0, aOff + dim <= a.Len(), bOff + dim <= b.Len().
+	fixed (a, b) {
+		unsafe {
+			let pa = a.AsPtr() + aOff
+			let pb = b.AsPtr() + bOff
+			for i + 16 <= dim {
+				let d0 = simd.F32x4.Load(pa + i).Sub(simd.F32x4.Load(pb + i))
+				let d1 = simd.F32x4.Load(pa + i + 4).Sub(simd.F32x4.Load(pb + i + 4))
+				let d2 = simd.F32x4.Load(pa + i + 8).Sub(simd.F32x4.Load(pb + i + 8))
+				let d3 = simd.F32x4.Load(pa + i + 12).Sub(simd.F32x4.Load(pb + i + 12))
+				acc0 = d0.Fma(d0, acc0)
+				acc1 = d1.Fma(d1, acc1)
+				acc2 = d2.Fma(d2, acc2)
+				acc3 = d3.Fma(d3, acc3)
+				i += 16
+			}
+			for i + 4 <= dim {
+				let d = simd.F32x4.Load(pa + i).Sub(simd.F32x4.Load(pb + i))
+				acc0 = d.Fma(d, acc0)
+				i += 4
+			}
+		}
+	}
+	var sum = acc0.Add(acc1).Add(acc2.Add(acc3)).Sum()
 	for i < dim {
 		let d = a[aOff + i] - b[bOff + i]
 		sum += d * d
@@ -492,196 +530,3 @@ pub fun CosineDistF32(a: Slice[F32], b: Slice[F32]) -> F32 {
 }
 
 // --- SQ8 scalar quantization kernels ---
-
-/// Asymmetric dot product between an `F32` query slice and an SQ8-encoded vector.
-///
-/// `qSum` must equal `SumF32(query)`.
-@NoGC
-pub fun DotSq8F32At(query: Slice[F32], codes: Slice[U8], cOff: I64, dim: I64, vmin: F32, scale: F32, qSum: F32) -> F32 {
-	var s0: F32 = 0.0 as F32
-	var s1: F32 = 0.0 as F32
-	var s2: F32 = 0.0 as F32
-	var s3: F32 = 0.0 as F32
-	var i: I64 = 0
-	let limit = dim - (dim & 3)
-	for i < limit {
-		s0 += query[i] * codes[cOff + i] as I64 as F32
-		s1 += query[i + 1] * codes[cOff + i + 1] as I64 as F32
-		s2 += query[i + 2] * codes[cOff + i + 2] as I64 as F32
-		s3 += query[i + 3] * codes[cOff + i + 3] as I64 as F32
-		i += 4
-	}
-	var acc = s0 + s1 + (s2 + s3)
-	for i < dim {
-		acc += query[i] * codes[cOff + i] as I64 as F32
-		i += 1
-	}
-	vmin * qSum + scale * acc
-}
-
-/// Asymmetric squared L2 distance between an `F32` query slice and an SQ8-encoded vector.
-@NoGC
-pub fun L2SqSq8F32At(query: Slice[F32], codes: Slice[U8], cOff: I64, dim: I64, vmin: F32, scale: F32) -> F32 {
-	var s0: F32 = 0.0 as F32
-	var s1: F32 = 0.0 as F32
-	var s2: F32 = 0.0 as F32
-	var s3: F32 = 0.0 as F32
-	var i: I64 = 0
-	let limit = dim - (dim & 3)
-	for i < limit {
-		let d0 = query[i] - (vmin + scale * codes[cOff + i] as I64 as F32)
-		let d1 = query[i + 1] - (vmin + scale * codes[cOff + i + 1] as I64 as F32)
-		let d2 = query[i + 2] - (vmin + scale * codes[cOff + i + 2] as I64 as F32)
-		let d3 = query[i + 3] - (vmin + scale * codes[cOff + i + 3] as I64 as F32)
-		s0 += d0 * d0
-		s1 += d1 * d1
-		s2 += d2 * d2
-		s3 += d3 * d3
-		i += 4
-	}
-	var sum = s0 + s1 + (s2 + s3)
-	for i < dim {
-		let d = query[i] - (vmin + scale * codes[cOff + i] as I64 as F32)
-		sum += d * d
-		i += 1
-	}
-	sum
-}
-
-/// Symmetric squared L2 distance between two SQ8-encoded vectors (4-way unrolled).
-@NoGC
-pub fun L2SqSq8PairAt(codes: Slice[U8], aOff: I64, aMin: F32, aScale: F32, bOff: I64, bMin: F32, bScale: F32, dim: I64) -> F32 {
-	var s0: F32 = 0.0 as F32
-	var s1: F32 = 0.0 as F32
-	var s2: F32 = 0.0 as F32
-	var s3: F32 = 0.0 as F32
-	let dMin = aMin - bMin
-	var i: I64 = 0
-	let limit = dim - (dim & 3)
-	for i < limit {
-		let d0 = dMin + aScale * codes[aOff + i] as I64 as F32 - bScale * codes[bOff + i] as I64 as F32
-		let d1 = dMin + aScale * codes[aOff + i + 1] as I64 as F32 - bScale * codes[bOff + i + 1] as I64 as F32
-		let d2 = dMin + aScale * codes[aOff + i + 2] as I64 as F32 - bScale * codes[bOff + i + 2] as I64 as F32
-		let d3 = dMin + aScale * codes[aOff + i + 3] as I64 as F32 - bScale * codes[bOff + i + 3] as I64 as F32
-		s0 += d0 * d0
-		s1 += d1 * d1
-		s2 += d2 * d2
-		s3 += d3 * d3
-		i += 4
-	}
-	var sum = s0 + s1 + (s2 + s3)
-	for i < dim {
-		let d = dMin + aScale * codes[aOff + i] as I64 as F32 - bScale * codes[bOff + i] as I64 as F32
-		sum += d * d
-		i += 1
-	}
-	sum
-}
-
-/// Symmetric dot product between two SQ8-encoded vectors using exact integer accumulation.
-@NoGC
-pub fun DotSq8PairAt(codes: Slice[U8], aOff: I64, aMin: F32, aScale: F32, bOff: I64, bMin: F32, bScale: F32, dim: I64) -> F32 {
-	var sumA: I64 = 0
-	var sumB: I64 = 0
-	var sumAB: I64 = 0
-	var i: I64 = 0
-	let limit = dim - (dim & 3)
-	for i < limit {
-		let a0 = codes[aOff + i] as I64
-		let b0 = codes[bOff + i] as I64
-		let a1 = codes[aOff + i + 1] as I64
-		let b1 = codes[bOff + i + 1] as I64
-		let a2 = codes[aOff + i + 2] as I64
-		let b2 = codes[bOff + i + 2] as I64
-		let a3 = codes[aOff + i + 3] as I64
-		let b3 = codes[bOff + i + 3] as I64
-		sumA += a0 + a1 + a2 + a3
-		sumB += b0 + b1 + b2 + b3
-		sumAB += a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
-		i += 4
-	}
-	for i < dim {
-		let av = codes[aOff + i] as I64
-		let bv = codes[bOff + i] as I64
-		sumA += av
-		sumB += bv
-		sumAB += av * bv
-		i += 1
-	}
-	dim as F32 * aMin * bMin + aMin * bScale * sumB as F32 + bMin * aScale * sumA as F32 + aScale * bScale * sumAB as F32
-}
-
-/// Quantizes `src[0..dim]` into `U8` codes `[0..255]` using affine min-max scaling
-/// and appends `dim` bytes to `dst`.
-///
-/// Returns `(minVal, scale)` such that `dequant(code) = minVal + scale * code`.
-pub fun Sq8EncodeAppend(src: Slice[F32], dst: List[U8], dim: I64) -> struct(F32, F32) {
-	if dim <= 0 { return .(0.0 as F32, 0.0 as F32) }
-	var vmin = src[0]
-	var vmax = src[0]
-	var i: I64 = 1
-	for i < dim {
-		let v = src[i]
-		if v < vmin {
-			vmin = v
-		}
-		if v > vmax {
-			vmax = v
-		}
-		i += 1
-	}
-	dst.Reserve(dim)
-	let range = vmax - vmin
-	if range <= 0.0 as F32 || !math.IsFinite(range as F64) {
-		i = 0
-		for i < dim {
-			dst.Push(0u8)
-			i += 1
-		}
-		return .(vmin, 0.0 as F32)
-	}
-	let scale = range / 255.0 as F32
-	let invScale = 255.0 as F32 / range
-	i = 0
-	for i < dim {
-		var q = ((src[i] - vmin) * invScale + 0.5 as F32) as I64
-		if q < 0 {
-			q = 0
-		}
-		if q > 255 {
-			q = 255
-		}
-		dst.Push(q as U8)
-		i += 1
-	}
-	.(vmin, scale)
-}
-
-/// Normalizes `src[0..dim]` to unit L2 length and appends `dim` elements to `dst`.
-///
-/// Returns `true` if `src` is a zero vector (in which case zeros are appended).
-pub fun NormalizeAppend(src: Slice[F32], dst: List[F32], dim: I64) -> Bool {
-	let nsq = NormSqF64(src[0..dim])
-	dst.Reserve(dim)
-	if nsq <= 0.0 || !math.IsFinite(nsq) {
-		var i: I64 = 0
-		for i < dim {
-			dst.Push(0.0 as F32)
-			i += 1
-		}
-		return true
-	}
-	let invNorm = (1.0 / math.Sqrt(nsq)) as F32
-	var i: I64 = 0
-	for i < dim {
-		dst.Push(src[i] * invNorm)
-		i += 1
-	}
-	false
-}
-
-/// Dequantizes a single SQ8 code back to `F32`.
-@NoGC
-pub fun Sq8Dequant(code: U8, vmin: F32, scale: F32) -> F32 {
-	vmin + scale * code as I64 as F32
-}

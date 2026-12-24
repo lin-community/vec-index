@@ -398,12 +398,7 @@ def HnswIndex {
 		} else if self.useF16 {
 			F16EncodeAppend(srcToStore, self.f16Data, self.dim)
 		} else {
-			self.data.Reserve(self.dim)
-			var i: I64 = 0
-			for i < self.dim {
-				self.data.Push(srcToStore[i])
-				i += 1
-			}
+			self.data.AppendSlice(srcToStore)
 		}
 		self.ids.Push(id)
 		self.deleted.Push(false)

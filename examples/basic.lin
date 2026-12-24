@@ -1,0 +1,8 @@
+import vec_index
+
+pub fun Main() -> I64 {
+	let a: List[F32] = [1.0 as F32, 2.0 as F32, 3.0 as F32, 4.0 as F32]
+	let b: List[F32] = [0.5 as F32, 1.0 as F32, 1.5 as F32, 2.0 as F32]
+	Println("dot=" + vec_index.DotF32(a.AsSlice(), b.AsSlice()).ToString())
+	0
+}

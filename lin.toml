@@ -1,6 +1,6 @@
 [package]
 name = "vec-index"
-version = "0.2.0"
+version = "0.2.1"
 lin = ">=0.21.0"
 license = "Apache-2.0"
 description = "Pure Lin embedded vector search index with SIMD kernels, Flat, HNSW, F16/SQ8 quantization, metadata filtering, and CRC32 snapshots"
