@@ -1,3 +1,6 @@
+//! SQ8 scalar quantization kernels (`DotSq8*`, `L2SqSq8*`, `Sq8EncodeAppend`, `Sq8Dequant`)
+//! and L2 normalization helper (`NormalizeAppend`).
+
 import core.cpu
 import core.math
 import core.simd

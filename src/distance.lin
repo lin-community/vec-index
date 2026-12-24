@@ -1,5 +1,6 @@
 //! `@NoGC` SIMD-accelerated distance kernels (`core.simd.{F32x4, F32x8}` gated by
-//! `core.cpu.Has(...)` with portable scalar fallbacks) and SQ8 scalar quantization helpers.
+//! `core.cpu.Has(...)` with portable scalar fallbacks).
+//! SQ8 quantization kernels live in `distance_sq8.lin`; F16 kernels live in `distance_f16.lin`.
 
 import core.cpu
 import core.math
@@ -66,41 +67,51 @@ fun DotF32AtScalar(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64)
 	sum
 }
 
+/// Raw-pointer 128-bit `core.simd.F32x4.Load` dot product kernel (4-way unrolled).
+///
+/// Caller must guarantee `pa[0..dim]` and `pb[0..dim]` are valid, pinned, readable ranges.
+@NoGC
+@Inline
+unsafe fun DotF32PtrSimd4(pa: *F32, pb: *F32, dim: I64) -> F32 {
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var acc2 = simd.F32x4.Zero()
+	var acc3 = simd.F32x4.Zero()
+	var i: I64 = 0
+	// SAFETY: caller guarantees pa[0..dim] and pb[0..dim] are valid pinned memory.
+	unsafe {
+		for i + 16 <= dim {
+			acc0 = simd.F32x4.Load(pa + i).Fma(simd.F32x4.Load(pb + i), acc0)
+			acc1 = simd.F32x4.Load(pa + i + 4).Fma(simd.F32x4.Load(pb + i + 4), acc1)
+			acc2 = simd.F32x4.Load(pa + i + 8).Fma(simd.F32x4.Load(pb + i + 8), acc2)
+			acc3 = simd.F32x4.Load(pa + i + 12).Fma(simd.F32x4.Load(pb + i + 12), acc3)
+			i += 16
+		}
+		for i + 4 <= dim {
+			acc0 = simd.F32x4.Load(pa + i).Fma(simd.F32x4.Load(pb + i), acc0)
+			i += 4
+		}
+		var sum = acc0.Add(acc1).Add(acc2.Add(acc3)).Sum()
+		for i < dim {
+			sum += *(pa + i) * *(pb + i)
+			i += 1
+		}
+		sum
+	}
+}
+
 /// 128-bit `core.simd.F32x4.Load` dot product kernel (4-way unrolled, bounds-checked before unsafe).
 @NoGC
 fun DotF32AtSimd4(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
 	if dim <= 0 || aOff < 0 || bOff < 0 || aOff + dim > a.Len() || bOff + dim > b.Len() {
 		return DotF32AtScalar(a, aOff, b, bOff, dim)
 	}
-	var acc0 = simd.F32x4.Zero()
-	var acc1 = simd.F32x4.Zero()
-	var acc2 = simd.F32x4.Zero()
-	var acc3 = simd.F32x4.Zero()
-	var i: I64 = 0
 	// SAFETY: checked aOff >= 0, bOff >= 0, aOff + dim <= a.Len(), bOff + dim <= b.Len().
 	fixed (a, b) {
 		unsafe {
-			let pa = a.AsPtr() + aOff
-			let pb = b.AsPtr() + bOff
-			for i + 16 <= dim {
-				acc0 = simd.F32x4.Load(pa + i).Fma(simd.F32x4.Load(pb + i), acc0)
-				acc1 = simd.F32x4.Load(pa + i + 4).Fma(simd.F32x4.Load(pb + i + 4), acc1)
-				acc2 = simd.F32x4.Load(pa + i + 8).Fma(simd.F32x4.Load(pb + i + 8), acc2)
-				acc3 = simd.F32x4.Load(pa + i + 12).Fma(simd.F32x4.Load(pb + i + 12), acc3)
-				i += 16
-			}
-			for i + 4 <= dim {
-				acc0 = simd.F32x4.Load(pa + i).Fma(simd.F32x4.Load(pb + i), acc0)
-				i += 4
-			}
+			DotF32PtrSimd4(a.AsPtr() + aOff, b.AsPtr() + bOff, dim)
 		}
 	}
-	var sum = acc0.Add(acc1).Add(acc2.Add(acc3)).Sum()
-	for i < dim {
-		sum += a[aOff + i] * b[bOff + i]
-		i += 1
-	}
-	sum
 }
 
 /// 256-bit `core.simd.F32x8` dot product kernel (zero `unsafe`).
@@ -192,47 +203,57 @@ fun L2SqF32AtScalar(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64
 	sum
 }
 
+/// Raw-pointer 128-bit `core.simd.F32x4.Load` squared L2 distance kernel (4-way unrolled).
+///
+/// Caller must guarantee `pa[0..dim]` and `pb[0..dim]` are valid, pinned, readable ranges.
+@NoGC
+@Inline
+unsafe fun L2SqF32PtrSimd4(pa: *F32, pb: *F32, dim: I64) -> F32 {
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var acc2 = simd.F32x4.Zero()
+	var acc3 = simd.F32x4.Zero()
+	var i: I64 = 0
+	// SAFETY: caller guarantees pa[0..dim] and pb[0..dim] are valid pinned memory.
+	unsafe {
+		for i + 16 <= dim {
+			let d0 = simd.F32x4.Load(pa + i).Sub(simd.F32x4.Load(pb + i))
+			let d1 = simd.F32x4.Load(pa + i + 4).Sub(simd.F32x4.Load(pb + i + 4))
+			let d2 = simd.F32x4.Load(pa + i + 8).Sub(simd.F32x4.Load(pb + i + 8))
+			let d3 = simd.F32x4.Load(pa + i + 12).Sub(simd.F32x4.Load(pb + i + 12))
+			acc0 = d0.Fma(d0, acc0)
+			acc1 = d1.Fma(d1, acc1)
+			acc2 = d2.Fma(d2, acc2)
+			acc3 = d3.Fma(d3, acc3)
+			i += 16
+		}
+		for i + 4 <= dim {
+			let d = simd.F32x4.Load(pa + i).Sub(simd.F32x4.Load(pb + i))
+			acc0 = d.Fma(d, acc0)
+			i += 4
+		}
+		var sum = acc0.Add(acc1).Add(acc2.Add(acc3)).Sum()
+		for i < dim {
+			let d = *(pa + i) - *(pb + i)
+			sum += d * d
+			i += 1
+		}
+		sum
+	}
+}
+
 /// 128-bit `core.simd.F32x4.Load` squared L2 distance kernel (4-way unrolled, bounds-checked).
 @NoGC
 fun L2SqF32AtSimd4(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64) -> F32 {
 	if dim <= 0 || aOff < 0 || bOff < 0 || aOff + dim > a.Len() || bOff + dim > b.Len() {
 		return L2SqF32AtScalar(a, aOff, b, bOff, dim)
 	}
-	var acc0 = simd.F32x4.Zero()
-	var acc1 = simd.F32x4.Zero()
-	var acc2 = simd.F32x4.Zero()
-	var acc3 = simd.F32x4.Zero()
-	var i: I64 = 0
 	// SAFETY: checked aOff >= 0, bOff >= 0, aOff + dim <= a.Len(), bOff + dim <= b.Len().
 	fixed (a, b) {
 		unsafe {
-			let pa = a.AsPtr() + aOff
-			let pb = b.AsPtr() + bOff
-			for i + 16 <= dim {
-				let d0 = simd.F32x4.Load(pa + i).Sub(simd.F32x4.Load(pb + i))
-				let d1 = simd.F32x4.Load(pa + i + 4).Sub(simd.F32x4.Load(pb + i + 4))
-				let d2 = simd.F32x4.Load(pa + i + 8).Sub(simd.F32x4.Load(pb + i + 8))
-				let d3 = simd.F32x4.Load(pa + i + 12).Sub(simd.F32x4.Load(pb + i + 12))
-				acc0 = d0.Fma(d0, acc0)
-				acc1 = d1.Fma(d1, acc1)
-				acc2 = d2.Fma(d2, acc2)
-				acc3 = d3.Fma(d3, acc3)
-				i += 16
-			}
-			for i + 4 <= dim {
-				let d = simd.F32x4.Load(pa + i).Sub(simd.F32x4.Load(pb + i))
-				acc0 = d.Fma(d, acc0)
-				i += 4
-			}
+			L2SqF32PtrSimd4(a.AsPtr() + aOff, b.AsPtr() + bOff, dim)
 		}
 	}
-	var sum = acc0.Add(acc1).Add(acc2.Add(acc3)).Sum()
-	for i < dim {
-		let d = a[aOff + i] - b[bOff + i]
-		sum += d * d
-		i += 1
-	}
-	sum
 }
 
 /// 256-bit `core.simd.F32x8` squared L2 distance kernel (zero `unsafe`).
@@ -528,5 +549,3 @@ pub fun CosineDistF32(a: Slice[F32], b: Slice[F32]) -> F32 {
 		CosineDistF32Scalar(a, b)
 	}
 }
-
-// --- SQ8 scalar quantization kernels ---

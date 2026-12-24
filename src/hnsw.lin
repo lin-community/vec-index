@@ -25,6 +25,7 @@ pub struct HnswIndex {
 	ids: List[I64]
 	deleted: List[Bool]
 	isZero: List[Bool]
+	hasAnyZero: Bool
 	metas: List[Map[String, String]]
 	idToSlot: Map[I64, I32]
 	liveCount: I64
@@ -39,9 +40,11 @@ pub struct HnswIndex {
 	nodeLevel: List[I32]
 	l0Deg: List[I32]
 	l0Adj: List[I32]
+	l0Dist: List[F32]
 	upperBase: List[I32]
 	upperDeg: List[I32]
 	upperAdj: List[I32]
+	upperDist: List[F32]
 	// Scratch buffers used exclusively by mutable Insert (never touched by Search)
 	scratch: HnswScratch
 }
@@ -91,6 +94,7 @@ def HnswIndex {
 			ids: []
 			deleted: []
 			isZero: []
+			hasAnyZero: false
 			metas: []
 			idToSlot: Map.New()
 			liveCount: 0
@@ -104,9 +108,11 @@ def HnswIndex {
 			nodeLevel: []
 			l0Deg: []
 			l0Adj: []
+			l0Dist: []
 			upperBase: []
 			upperDeg: []
 			upperAdj: []
+			upperDist: []
 			scratch: HnswScratch.New()
 		})
 	}
@@ -253,13 +259,14 @@ def HnswIndex {
 		}
 	}
 
-	fun SetNeighbors(var self, node: I32, layer: I32, nbs: List[I32]) {
+	fun SetNeighborsWithDist(var self, node: I32, layer: I32, nbs: List[I32], dists: List[F32]) {
 		let cnt = nbs.Len()
 		if layer == 0 {
 			let base = node as I64 * self.mMax0
 			var i: I64 = 0
 			for i < cnt {
 				self.l0Adj[base + i] = nbs[i]
+				self.l0Dist[base + i] = dists[i]
 				i += 1
 			}
 			self.l0Deg[node as I64] = cnt as I32
@@ -269,96 +276,10 @@ def HnswIndex {
 			var i: I64 = 0
 			for i < cnt {
 				self.upperAdj[base + i] = nbs[i]
+				self.upperDist[base + i] = dists[i]
 				i += 1
 			}
 			self.upperDeg[slot] = cnt as I32
-		}
-	}
-
-	/// Runs layer beam search using `self.scratch` (zero per-call heap/visited allocations).
-	fun SearchLayerInsert(var self, qSlice: Slice[F32], qZero: Bool, qSum: F32, entry: I32, entryDist: F32, ef: I64, layer: I32, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) {
-		self.scratch.vis.Prepare(self.ids.Len())
-		_ = self.scratch.vis.Insert(entry)
-		self.scratch.cands.Clear()
-		self.scratch.res.Clear()
-		self.scratch.cands.Push(entryDist, entry)
-		self.scratch.res.Push(entryDist, entry)
-		for !self.scratch.cands.IsEmpty() {
-			let cur = self.scratch.cands.Pop()
-			let curDist = cur.0
-			let curId = cur.1
-			if self.scratch.res.Len() >= ef && curDist > self.scratch.res.PeekDist() {
-				break
-			}
-			let deg = self.NeighborDeg(curId, layer)
-			let base = self.NeighborOffset(curId, layer)
-			var i: I64 = 0
-			for i < deg {
-				let nb = if layer == 0 { self.l0Adj[base + i] } else { self.upperAdj[base + i] }
-				if self.scratch.vis.Insert(nb) {
-					let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, f16Slice, codeSlice)
-					if self.scratch.res.Len() < ef || d < self.scratch.res.PeekDist() {
-						self.scratch.cands.Push(d, nb)
-						self.scratch.res.Push(d, nb)
-						if self.scratch.res.Len() > ef {
-							_ = self.scratch.res.Pop()
-						}
-					}
-				}
-				i += 1
-			}
-		}
-	}
-
-	/// Algorithm 4 neighbor selection on pre-sorted ascending `(candDists, candIds)`.
-	/// Writes chosen IDs into `outIds` (and distances into `outDists` when `saveDists` is true).
-	fun SelectHeuristicSorted(self, candDists: List[F32], candIds: List[I32], maxConn: I64, outIds: List[I32], outDists: List[F32], saveDists: Bool, discarded: List[I32], discardedDists: List[F32], dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) {
-		outIds.Clear()
-		if saveDists {
-			outDists.Clear()
-		}
-		discarded.Clear()
-		if saveDists {
-			discardedDists.Clear()
-		}
-		let n = candIds.Len()
-		var i: I64 = 0
-		for i < n && outIds.Len() < maxConn {
-			let eId = candIds[i]
-			let eDist = candDists[i]
-			var keep = true
-			var j: I64 = 0
-			let sLen = outIds.Len()
-			for j < sLen {
-				let rId = outIds[j]
-				let dER = self.DistSlots(eId as I64, rId as I64, dataSlice, f16Slice, codeSlice)
-				if dER < eDist {
-					keep = false
-					break
-				}
-				j += 1
-			}
-			if keep {
-				outIds.Push(eId)
-				if saveDists {
-					outDists.Push(eDist)
-				}
-			} else {
-				discarded.Push(eId)
-				if saveDists {
-					discardedDists.Push(eDist)
-				}
-			}
-			i += 1
-		}
-		var dIdx: I64 = 0
-		let dLen = discarded.Len()
-		for outIds.Len() < maxConn && dIdx < dLen {
-			outIds.Push(discarded[dIdx])
-			if saveDists {
-				outDists.Push(discardedDists[dIdx])
-			}
-			dIdx += 1
 		}
 	}
 
@@ -403,6 +324,9 @@ def HnswIndex {
 		self.ids.Push(id)
 		self.deleted.Push(false)
 		self.isZero.Push(zeroFlag)
+		if zeroFlag {
+			self.hasAnyZero = true
+		}
 		self.metas.Push(CloneMeta(meta))
 		self.idToSlot.Set(id, slot)
 		self.liveCount += 1
@@ -411,9 +335,11 @@ def HnswIndex {
 		self.nodeLevel.Push(level)
 		self.l0Deg.Push(0)
 		self.l0Adj.Reserve(self.mMax0)
+		self.l0Dist.Reserve(self.mMax0)
 		var li: I64 = 0
 		for li < self.mMax0 {
 			self.l0Adj.Push(-1)
+			self.l0Dist.Push(0.0 as F32)
 			li += 1
 		}
 		if level > 0 {
@@ -422,12 +348,14 @@ def HnswIndex {
 			let lvlCount = level as I64
 			self.upperDeg.Reserve(lvlCount)
 			self.upperAdj.Reserve(lvlCount * self.m)
+			self.upperDist.Reserve(lvlCount * self.m)
 			li = 0
 			for li < lvlCount {
 				self.upperDeg.Push(0)
 				var mi: I64 = 0
 				for mi < self.m {
 					self.upperAdj.Push(-1)
+					self.upperDist.Push(0.0 as F32)
 					mi += 1
 				}
 				li += 1
@@ -442,6 +370,7 @@ def HnswIndex {
 			return .Ok(.())
 		}
 
+		let useSimd4 = !UseSimdF32x8() && UseSimdF32x4()
 		let dataSlice = self.data.AsSlice()
 		let f16Slice = self.f16Data.AsSlice()
 		let codeSlice = self.codes.AsSlice()
@@ -459,7 +388,7 @@ def HnswIndex {
 		let topLink = if level < self.maxLevel { level } else { self.maxLevel }
 		lc = topLink
 		for lc >= 0 {
-			self.SearchLayerInsert(srcToStore, zeroFlag, qSum, curr, currDist, self.efConstruction, lc, dataSlice, f16Slice, codeSlice)
+			self.SearchLayerInsert(srcToStore, zeroFlag, qSum, curr, currDist, self.efConstruction, lc, useSimd4, dataSlice, f16Slice, codeSlice)
 			// Pop max-heap backwards directly into ascending order (eliminates SortPairsAsc).
 			let rLen = self.scratch.res.Len()
 			self.scratch.candDists.Clear()
@@ -479,8 +408,8 @@ def HnswIndex {
 			}
 			let mMax = if lc == 0 { self.mMax0 } else { self.m }
 			// HNSW Algorithm 1: forward selection picks up to `M` neighbors; reverse edges fill up to `mMax`.
-			self.SelectHeuristicSorted(self.scratch.candDists, self.scratch.candIds, self.m, self.scratch.selected, self.scratch.selectedDists, true, self.scratch.discarded, self.scratch.discardedDists, dataSlice, f16Slice, codeSlice)
-			self.SetNeighbors(slot, lc, self.scratch.selected)
+			self.SelectHeuristicSorted(self.scratch.candDists, self.scratch.candIds, self.m, self.scratch.selected, self.scratch.selectedDists, true, self.scratch.discarded, self.scratch.discardedDists, useSimd4, dataSlice, f16Slice, codeSlice)
+			self.SetNeighborsWithDist(slot, lc, self.scratch.selected, self.scratch.selectedDists)
 			var bestNext = curr
 			var bestNextDist = currDist
 			var si: I64 = 0
@@ -495,28 +424,41 @@ def HnswIndex {
 				let deg = self.NeighborDeg(nb, lc)
 				if deg < mMax {
 					if lc == 0 {
-						self.l0Adj[nb as I64 * self.mMax0 + deg] = slot
+						let idx0 = nb as I64 * self.mMax0 + deg
+						self.l0Adj[idx0] = slot
+						self.l0Dist[idx0] = dSlotNb
 						self.l0Deg[nb as I64] = (deg + 1) as I32
 					} else {
 						let uSlot = self.upperBase[nb as I64] as I64 + (lc - 1) as I64
-						self.upperAdj[uSlot * self.m + deg] = slot
+						let idxU = uSlot * self.m + deg
+						self.upperAdj[idxU] = slot
+						self.upperDist[idxU] = dSlotNb
 						self.upperDeg[uSlot] = (deg + 1) as I32
 					}
 				} else {
 					self.scratch.nbDists.Clear()
 					self.scratch.nbIds.Clear()
 					var bi: I64 = 0
-					for bi < deg {
-						let other = self.NeighborAt(nb, lc, bi)
-						self.scratch.nbIds.Push(other)
-						self.scratch.nbDists.Push(self.DistSlots(nb as I64, other as I64, dataSlice, f16Slice, codeSlice))
-						bi += 1
+					if lc == 0 {
+						let base0 = nb as I64 * self.mMax0
+						for bi < deg {
+							self.scratch.nbIds.Push(self.l0Adj[base0 + bi])
+							self.scratch.nbDists.Push(self.l0Dist[base0 + bi])
+							bi += 1
+						}
+					} else {
+						let baseU = (self.upperBase[nb as I64] as I64 + (lc - 1) as I64) * self.m
+						for bi < deg {
+							self.scratch.nbIds.Push(self.upperAdj[baseU + bi])
+							self.scratch.nbDists.Push(self.upperDist[baseU + bi])
+							bi += 1
+						}
 					}
 					self.scratch.nbIds.Push(slot)
 					self.scratch.nbDists.Push(dSlotNb)
 					SortPairsAsc(self.scratch.nbDists, self.scratch.nbIds)
-					self.SelectHeuristicSorted(self.scratch.nbDists, self.scratch.nbIds, mMax, self.scratch.candIds, self.scratch.candDists, false, self.scratch.discarded, self.scratch.discardedDists, dataSlice, f16Slice, codeSlice)
-					self.SetNeighbors(nb, lc, self.scratch.candIds)
+					self.SelectHeuristicSorted(self.scratch.nbDists, self.scratch.nbIds, mMax, self.scratch.candIds, self.scratch.candDists, true, self.scratch.discarded, self.scratch.discardedDists, useSimd4, dataSlice, f16Slice, codeSlice)
+					self.SetNeighborsWithDist(nb, lc, self.scratch.candIds, self.scratch.candDists)
 				}
 				si += 1
 			}

@@ -421,9 +421,11 @@ def HnswIndex {
 		let nodeLevel: List[I32] = []
 		let l0Deg: List[I32] = []
 		let l0Adj: List[I32] = []
+		let l0Dist: List[F32] = []
 		let upperBase: List[I32] = []
 		let upperDeg: List[I32] = []
 		let upperAdj: List[I32] = []
+		let upperDist: List[F32] = []
 		var i: I64 = 0
 		for i < hdr.count {
 			let lvl = try r.ReadI32LE()
@@ -443,10 +445,12 @@ def HnswIndex {
 					return .Err(VecError.New(.Corrupt, "neighbor id out of range"))
 				}
 				l0Adj.Push(nb)
+				l0Dist.Push(0.0 as F32)
 				j += 1
 			}
 			for j < mMax0 {
 				l0Adj.Push(-1)
+				l0Dist.Push(0.0 as F32)
 				j += 1
 			}
 			if lvl > 0 {
@@ -465,10 +469,12 @@ def HnswIndex {
 							return .Err(VecError.New(.Corrupt, "upper neighbor id out of range"))
 						}
 						upperAdj.Push(nb)
+						upperDist.Push(0.0 as F32)
 						j += 1
 					}
 					for j < m {
 						upperAdj.Push(-1)
+						upperDist.Push(0.0 as F32)
 						j += 1
 					}
 					lc += 1
@@ -481,7 +487,16 @@ def HnswIndex {
 		if r.Rem() != 0 {
 			return .Err(VecError.New(.Corrupt, "unexpected trailing bytes in snapshot"))
 		}
-		.Ok(HnswIndex{
+		var hasAnyZero = false
+		i = 0
+		for i < hdr.count {
+			if isZero[i] {
+				hasAnyZero = true
+				break
+			}
+			i += 1
+		}
+		var idx = HnswIndex{
 			dim: hdr.dim
 			metric: hdr.metric
 			m: m
@@ -497,6 +512,7 @@ def HnswIndex {
 			ids: ids
 			deleted: deleted
 			isZero: isZero
+			hasAnyZero: hasAnyZero
 			metas: metas
 			idToSlot: idToSlot
 			liveCount: hdr.liveCount
@@ -510,11 +526,41 @@ def HnswIndex {
 			nodeLevel: nodeLevel
 			l0Deg: l0Deg
 			l0Adj: l0Adj
+			l0Dist: l0Dist
 			upperBase: upperBase
 			upperDeg: upperDeg
 			upperAdj: upperAdj
+			upperDist: upperDist
 			scratch: HnswScratch.New()
-		})
+		}
+		let dataSlice = idx.data.AsSlice()
+		let f16Slice = idx.f16Data.AsSlice()
+		let codeSlice = idx.codes.AsSlice()
+		i = 0
+		for i < hdr.count {
+			let base0 = i * mMax0
+			let deg0 = idx.l0Deg[i] as I64
+			var j: I64 = 0
+			for j < deg0 {
+				idx.l0Dist[base0 + j] = idx.DistSlots(i, idx.l0Adj[base0 + j] as I64, dataSlice, f16Slice, codeSlice)
+				j += 1
+			}
+			let lvl = idx.nodeLevel[i]
+			var lc: I32 = 1
+			for lc <= lvl {
+				let uSlot = idx.upperBase[i] as I64 + (lc - 1) as I64
+				let baseU = uSlot * m
+				let degU = idx.upperDeg[uSlot] as I64
+				j = 0
+				for j < degU {
+					idx.upperDist[baseU + j] = idx.DistSlots(i, idx.upperAdj[baseU + j] as I64, dataSlice, f16Slice, codeSlice)
+					j += 1
+				}
+				lc += 1
+			}
+			i += 1
+		}
+		.Ok(idx)
 	}
 
 	/// Loads an `HnswIndex` from `path` using default `VecLimits`.

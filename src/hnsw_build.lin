@@ -1,0 +1,277 @@
+//! HNSW build-time layer search and Algorithm 4 heuristic neighbor selection.
+//!
+//! Includes zero-per-call-overhead `core.simd.F32x4.Load` fast paths for F32 graphs
+//! (single outer `fixed` pin, cached SIMD capability, hoisted query/candidate pointers,
+//! and `DistMaxHeap.ReplaceTop`). All non-F32/zero-vector cases use the exact generic path.
+
+def HnswIndex {
+	/// Fast-path `SearchLayerInsert` for F32 graphs on targets with `F32x4` SIMD (layer 0 or upper).
+	fun SearchLayerInsertF32Simd4(var self, qSlice: Slice[F32], entry: I32, entryDist: F32, ef: I64, layer: I32, dataSlice: Slice[F32]) {
+		let nodeCount = self.ids.Len()
+		let dim = self.dim
+		self.scratch.vis.Prepare(nodeCount)
+		_ = self.scratch.vis.Insert(entry)
+		self.scratch.cands.Clear()
+		self.scratch.res.Clear()
+		self.scratch.cands.Push(entryDist, entry)
+		self.scratch.res.Push(entryDist, entry)
+		var resLen: I64 = 1
+		var worstDist = entryDist
+		let isCosine = self.metric == .Cosine
+		let isL2 = self.metric == .L2
+		let mMax0 = self.mMax0
+		let m = self.m
+		let isLayer0 = layer == 0
+		let visMarks = self.scratch.vis.marks.AsSlice()
+		let epoch = self.scratch.vis.epoch
+		let l0DegSlice = self.l0Deg.AsSlice()
+		let l0AdjSlice = self.l0Adj.AsSlice()
+		let uBaseSlice = self.upperBase.AsSlice()
+		let uDegSlice = self.upperDeg.AsSlice()
+		let uAdjSlice = self.upperAdj.AsSlice()
+		// SAFETY: all slices are non-resized during this loop; node IDs < nodeCount and
+		// (node * dim + dim) <= dataSlice.Len(), validated by Insert invariants.
+		fixed (qSlice, dataSlice, visMarks) {
+			fixed (l0DegSlice, l0AdjSlice, uBaseSlice) {
+				fixed (uDegSlice, uAdjSlice) {
+					unsafe {
+						let pq = qSlice.AsPtr()
+						let pd = dataSlice.AsPtr()
+						let vp = visMarks.AsPtr()
+						let l0DegP = l0DegSlice.AsPtr()
+						let l0AdjP = l0AdjSlice.AsPtr()
+						let uBaseP = uBaseSlice.AsPtr()
+						let uDegP = uDegSlice.AsPtr()
+						let uAdjP = uAdjSlice.AsPtr()
+						for !self.scratch.cands.IsEmpty() {
+							let cur = self.scratch.cands.Pop()
+							let curDist = cur.0
+							let curId = cur.1
+							if resLen >= ef && curDist > worstDist { break }
+							var deg: I64 = 0
+							var adjP: *I32 = l0AdjP
+							if isLayer0 {
+								let ci = curId as I64
+								deg = *(l0DegP + ci) as I64
+								adjP = l0AdjP + ci * mMax0
+							} else {
+								let uSlot = *(uBaseP + curId as I64) as I64 + (layer - 1) as I64
+								deg = *(uDegP + uSlot) as I64
+								adjP = uAdjP + uSlot * m
+							}
+							var i: I64 = 0
+							for i < deg {
+								let nb = *(adjP + i)
+								let nbIdx = nb as I64
+								if *(vp + nbIdx) != epoch {
+									*(vp + nbIdx) = epoch
+									let pNb = pd + nbIdx * dim
+									let d = if isL2 {
+										L2SqF32PtrSimd4(pq, pNb, dim)
+									} else if isCosine {
+										1.0 as F32 - DotF32PtrSimd4(pq, pNb, dim)
+									} else {
+										0.0 as F32 - DotF32PtrSimd4(pq, pNb, dim)
+									}
+									if resLen < ef {
+										self.scratch.cands.Push(d, nb)
+										self.scratch.res.Push(d, nb)
+										resLen += 1
+										worstDist = self.scratch.res.PeekDist()
+									} else if d < worstDist {
+										self.scratch.cands.Push(d, nb)
+										self.scratch.res.ReplaceTop(d, nb)
+										worstDist = self.scratch.res.PeekDist()
+									}
+								}
+								i += 1
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// Runs layer beam search using `self.scratch` (zero per-call heap/visited allocations).
+	fun SearchLayerInsert(var self, qSlice: Slice[F32], qZero: Bool, qSum: F32, entry: I32, entryDist: F32, ef: I64, layer: I32, useSimd4: Bool, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) {
+		if useSimd4 && !self.useSq8 && !self.useF16 && !self.hasAnyZero && !qZero && qSlice.Len() >= self.dim && self.dim > 0 {
+			self.SearchLayerInsertF32Simd4(qSlice, entry, entryDist, ef, layer, dataSlice)
+			return
+		}
+		self.scratch.vis.Prepare(self.ids.Len())
+		_ = self.scratch.vis.Insert(entry)
+		self.scratch.cands.Clear()
+		self.scratch.res.Clear()
+		self.scratch.cands.Push(entryDist, entry)
+		self.scratch.res.Push(entryDist, entry)
+		var resLen: I64 = 1
+		var worstDist = entryDist
+		for !self.scratch.cands.IsEmpty() {
+			let cur = self.scratch.cands.Pop()
+			let curDist = cur.0
+			let curId = cur.1
+			if resLen >= ef && curDist > worstDist { break }
+			let deg = self.NeighborDeg(curId, layer)
+			let base = self.NeighborOffset(curId, layer)
+			var i: I64 = 0
+			for i < deg {
+				let nb = if layer == 0 { self.l0Adj[base + i] } else { self.upperAdj[base + i] }
+				if self.scratch.vis.Insert(nb) {
+					let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, f16Slice, codeSlice)
+					if resLen < ef {
+						self.scratch.cands.Push(d, nb)
+						self.scratch.res.Push(d, nb)
+						resLen += 1
+						worstDist = self.scratch.res.PeekDist()
+					} else if d < worstDist {
+						self.scratch.cands.Push(d, nb)
+						self.scratch.res.ReplaceTop(d, nb)
+						worstDist = self.scratch.res.PeekDist()
+					}
+				}
+				i += 1
+			}
+		}
+	}
+
+	/// Fast-path Algorithm 4 selection for non-zero F32 graphs with `F32x4` SIMD.
+	/// Uses stack `Array[I32, 256]` for selected IDs (`mMax0 <= 256`) and a single `fixed` pin.
+	fun SelectHeuristicSortedF32Simd4(self, candDists: List[F32], candIds: List[I32], maxConn: I64, outIds: List[I32], outDists: List[F32], saveDists: Bool, discarded: List[I32], discardedDists: List[F32], dataSlice: Slice[F32]) {
+		outIds.Clear()
+		if saveDists {
+			outDists.Clear()
+		}
+		discarded.Clear()
+		if saveDists {
+			discardedDists.Clear()
+		}
+		let n = candIds.Len()
+		if n == 0 || maxConn <= 0 { return }
+		let dim = self.dim
+		let isCosine = self.metric == .Cosine
+		let isL2 = self.metric == .L2
+		let cDistsSlice = candDists.AsSlice()
+		let cIdsSlice = candIds.AsSlice()
+		var selIds: Array[I32, 256] = Array.Zero()
+		var selDists: Array[F32, 256] = Array.Zero()
+		var sLen: I64 = 0
+		// SAFETY: candIds/candDists/dataSlice are read-only here; all slot IDs < ids.Len()
+		// and sLen < maxConn <= 256.
+		fixed (dataSlice, cDistsSlice, cIdsSlice) {
+			unsafe {
+				let pd = dataSlice.AsPtr()
+				let cdP = cDistsSlice.AsPtr()
+				let ciP = cIdsSlice.AsPtr()
+				var i: I64 = 0
+				for i < n && sLen < maxConn {
+					let eId = *(ciP + i)
+					let eDist = *(cdP + i)
+					let pe = pd + eId as I64 * dim
+					var keep = true
+					var j: I64 = 0
+					for j < sLen {
+						let rId = selIds[j]
+						let pr = pd + rId as I64 * dim
+						let dER = if isL2 {
+							L2SqF32PtrSimd4(pe, pr, dim)
+						} else if isCosine {
+							1.0 as F32 - DotF32PtrSimd4(pe, pr, dim)
+						} else {
+							0.0 as F32 - DotF32PtrSimd4(pe, pr, dim)
+						}
+						if dER < eDist {
+							keep = false
+							break
+						}
+						j += 1
+					}
+					if keep {
+						selIds[sLen] = eId
+						selDists[sLen] = eDist
+						sLen += 1
+					} else {
+						discarded.Push(eId)
+						if saveDists {
+							discardedDists.Push(eDist)
+						}
+					}
+					i += 1
+				}
+			}
+		}
+		var si: I64 = 0
+		for si < sLen {
+			outIds.Push(selIds[si])
+			if saveDists {
+				outDists.Push(selDists[si])
+			}
+			si += 1
+		}
+		var dIdx: I64 = 0
+		let dLen = discarded.Len()
+		for outIds.Len() < maxConn && dIdx < dLen {
+			outIds.Push(discarded[dIdx])
+			if saveDists {
+				outDists.Push(discardedDists[dIdx])
+			}
+			dIdx += 1
+		}
+	}
+
+	/// Algorithm 4 neighbor selection on pre-sorted ascending `(candDists, candIds)`.
+	/// Writes chosen IDs into `outIds` (and distances into `outDists` when `saveDists` is true).
+	fun SelectHeuristicSorted(self, candDists: List[F32], candIds: List[I32], maxConn: I64, outIds: List[I32], outDists: List[F32], saveDists: Bool, discarded: List[I32], discardedDists: List[F32], useSimd4: Bool, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) {
+		if useSimd4 && !self.useSq8 && !self.useF16 && !self.hasAnyZero && maxConn <= 256 && self.dim > 0 {
+			self.SelectHeuristicSortedF32Simd4(candDists, candIds, maxConn, outIds, outDists, saveDists, discarded, discardedDists, dataSlice)
+			return
+		}
+		outIds.Clear()
+		if saveDists {
+			outDists.Clear()
+		}
+		discarded.Clear()
+		if saveDists {
+			discardedDists.Clear()
+		}
+		let n = candIds.Len()
+		var i: I64 = 0
+		for i < n && outIds.Len() < maxConn {
+			let eId = candIds[i]
+			let eDist = candDists[i]
+			var keep = true
+			var j: I64 = 0
+			let sLen = outIds.Len()
+			for j < sLen {
+				let rId = outIds[j]
+				let dER = self.DistSlots(eId as I64, rId as I64, dataSlice, f16Slice, codeSlice)
+				if dER < eDist {
+					keep = false
+					break
+				}
+				j += 1
+			}
+			if keep {
+				outIds.Push(eId)
+				if saveDists {
+					outDists.Push(eDist)
+				}
+			} else {
+				discarded.Push(eId)
+				if saveDists {
+					discardedDists.Push(eDist)
+				}
+			}
+			i += 1
+		}
+		var dIdx: I64 = 0
+		let dLen = discarded.Len()
+		for outIds.Len() < maxConn && dIdx < dLen {
+			outIds.Push(discarded[dIdx])
+			if saveDists {
+				outDists.Push(discardedDists[dIdx])
+			}
+			dIdx += 1
+		}
+	}
+}

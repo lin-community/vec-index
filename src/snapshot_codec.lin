@@ -18,10 +18,12 @@ const FLAG_F16: U8 = 2u8
 const HEADER_LEN: I64 = 26
 
 fun F32ToU32Bits(v: F32) -> U32 {
+	// SAFETY: F32 and U32 are both 32-bit trivial scalars; BitCast reinterprets bits.
 	unsafe mem.BitCast[U32, F32](v)
 }
 
 fun U32BitsToF32(b: U32) -> F32 {
+	// SAFETY: U32 and F32 are both 32-bit trivial scalars; BitCast reinterprets bits.
 	unsafe mem.BitCast[F32, U32](b)
 }
 

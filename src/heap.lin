@@ -32,15 +32,25 @@ def DistMinHeap {
 		var i = self.dists.Len()
 		self.dists.Push(dist)
 		self.ids.Push(id)
-		for i > 0 {
-			let p = i - 1 >> 1
-			if self.dists[p] <= dist { break }
-			self.dists[i] = self.dists[p]
-			self.ids[i] = self.ids[p]
-			i = p
+		let dSlice = self.dists.AsSlice()
+		let iSlice = self.ids.AsSlice()
+		// SAFETY: i < dSlice.Len() and dSlice.Len() == iSlice.Len(); p < i for all iterations.
+		fixed (dSlice, iSlice) {
+			unsafe {
+				let dp = dSlice.AsPtr()
+				let ip = iSlice.AsPtr()
+				for i > 0 {
+					let p = i - 1 >> 1
+					let pd = *(dp + p)
+					if pd <= dist { break }
+					*(dp + i) = pd
+					*(ip + i) = *(ip + p)
+					i = p
+				}
+				*(dp + i) = dist
+				*(ip + i) = id
+			}
 		}
-		self.dists[i] = dist
-		self.ids[i] = id
 	}
 
 	fun Pop(var self) -> struct(F32, I32) {
@@ -52,22 +62,36 @@ def DistMinHeap {
 		_ = self.dists.Pop()
 		_ = self.ids.Pop()
 		if lastIdx > 0 {
-			var i: I64 = 0
-			for true {
-				let l = i * 2 + 1
-				if l >= lastIdx { break }
-				var smallest = l
-				let r = l + 1
-				if r < lastIdx && self.dists[r] < self.dists[l] {
-					smallest = r
+			let dSlice = self.dists.AsSlice()
+			let iSlice = self.ids.AsSlice()
+			// SAFETY: dSlice.Len() == iSlice.Len() == lastIdx > 0; l, r, smallest < lastIdx.
+			fixed (dSlice, iSlice) {
+				unsafe {
+					let dp = dSlice.AsPtr()
+					let ip = iSlice.AsPtr()
+					var i: I64 = 0
+					for true {
+						let l = i * 2 + 1
+						if l >= lastIdx { break }
+						var smallest = l
+						var sd = *(dp + l)
+						let r = l + 1
+						if r < lastIdx {
+							let rd = *(dp + r)
+							if rd < sd {
+								smallest = r
+								sd = rd
+							}
+						}
+						if lastDist <= sd { break }
+						*(dp + i) = sd
+						*(ip + i) = *(ip + smallest)
+						i = smallest
+					}
+					*(dp + i) = lastDist
+					*(ip + i) = lastId
 				}
-				if lastDist <= self.dists[smallest] { break }
-				self.dists[i] = self.dists[smallest]
-				self.ids[i] = self.ids[smallest]
-				i = smallest
 			}
-			self.dists[i] = lastDist
-			self.ids[i] = lastId
 		}
 		.(topDist, topId)
 	}
@@ -105,15 +129,61 @@ def DistMaxHeap {
 		var i = self.dists.Len()
 		self.dists.Push(dist)
 		self.ids.Push(id)
-		for i > 0 {
-			let p = i - 1 >> 1
-			if self.dists[p] >= dist { break }
-			self.dists[i] = self.dists[p]
-			self.ids[i] = self.ids[p]
-			i = p
+		let dSlice = self.dists.AsSlice()
+		let iSlice = self.ids.AsSlice()
+		// SAFETY: i < dSlice.Len() and dSlice.Len() == iSlice.Len(); p < i for all iterations.
+		fixed (dSlice, iSlice) {
+			unsafe {
+				let dp = dSlice.AsPtr()
+				let ip = iSlice.AsPtr()
+				for i > 0 {
+					let p = i - 1 >> 1
+					let pd = *(dp + p)
+					if pd >= dist { break }
+					*(dp + i) = pd
+					*(ip + i) = *(ip + p)
+					i = p
+				}
+				*(dp + i) = dist
+				*(ip + i) = id
+			}
 		}
-		self.dists[i] = dist
-		self.ids[i] = id
+	}
+
+	/// Replaces the root (maximum) element with `(dist, id)` in a single sift-down pass.
+	fun ReplaceTop(var self, dist: F32, id: I32) {
+		let n = self.dists.Len()
+		if n <= 0 { return }
+		let dSlice = self.dists.AsSlice()
+		let iSlice = self.ids.AsSlice()
+		// SAFETY: dSlice.Len() == iSlice.Len() == n > 0; l, r, largest < n.
+		fixed (dSlice, iSlice) {
+			unsafe {
+				let dp = dSlice.AsPtr()
+				let ip = iSlice.AsPtr()
+				var i: I64 = 0
+				for true {
+					let l = i * 2 + 1
+					if l >= n { break }
+					var largest = l
+					var ld = *(dp + l)
+					let r = l + 1
+					if r < n {
+						let rd = *(dp + r)
+						if rd > ld {
+							largest = r
+							ld = rd
+						}
+					}
+					if dist >= ld { break }
+					*(dp + i) = ld
+					*(ip + i) = *(ip + largest)
+					i = largest
+				}
+				*(dp + i) = dist
+				*(ip + i) = id
+			}
+		}
 	}
 
 	fun Pop(var self) -> struct(F32, I32) {
@@ -125,22 +195,36 @@ def DistMaxHeap {
 		_ = self.dists.Pop()
 		_ = self.ids.Pop()
 		if lastIdx > 0 {
-			var i: I64 = 0
-			for true {
-				let l = i * 2 + 1
-				if l >= lastIdx { break }
-				var largest = l
-				let r = l + 1
-				if r < lastIdx && self.dists[r] > self.dists[l] {
-					largest = r
+			let dSlice = self.dists.AsSlice()
+			let iSlice = self.ids.AsSlice()
+			// SAFETY: dSlice.Len() == iSlice.Len() == lastIdx > 0; l, r, largest < lastIdx.
+			fixed (dSlice, iSlice) {
+				unsafe {
+					let dp = dSlice.AsPtr()
+					let ip = iSlice.AsPtr()
+					var i: I64 = 0
+					for true {
+						let l = i * 2 + 1
+						if l >= lastIdx { break }
+						var largest = l
+						var ld = *(dp + l)
+						let r = l + 1
+						if r < lastIdx {
+							let rd = *(dp + r)
+							if rd > ld {
+								largest = r
+								ld = rd
+							}
+						}
+						if lastDist >= ld { break }
+						*(dp + i) = ld
+						*(ip + i) = *(ip + largest)
+						i = largest
+					}
+					*(dp + i) = lastDist
+					*(ip + i) = lastId
 				}
-				if lastDist >= self.dists[largest] { break }
-				self.dists[i] = self.dists[largest]
-				self.ids[i] = self.ids[largest]
-				i = largest
 			}
-			self.dists[i] = lastDist
-			self.ids[i] = lastId
 		}
 		.(topDist, topId)
 	}
@@ -233,19 +317,32 @@ fun SplitMix64Next(var state: U64) -> U64 {
 /// Sorts parallel `(dists, ids)` arrays ascending by distance (deterministic tie-break by id).
 fun SortPairsAsc(dists: List[F32], ids: List[I32]) {
 	let n = dists.Len()
-	var i: I64 = 1
-	for i < n {
-		let d = dists[i]
-		let id = ids[i]
-		var j = i - 1
-		for j >= 0 && (dists[j] > d || dists[j] == d && ids[j] > id) {
-			dists[j + 1] = dists[j]
-			ids[j + 1] = ids[j]
-			j -= 1
+	if n <= 1 || ids.Len() != n { return }
+	let dSlice = dists.AsSlice()
+	let iSlice = ids.AsSlice()
+	// SAFETY: dSlice.Len() == iSlice.Len() == n; all indices stay within [0, n).
+	fixed (dSlice, iSlice) {
+		unsafe {
+			let dp = dSlice.AsPtr()
+			let ip = iSlice.AsPtr()
+			var i: I64 = 1
+			for i < n {
+				let d = *(dp + i)
+				let id = *(ip + i)
+				var j = i - 1
+				for j >= 0 {
+					let dj = *(dp + j)
+					let ij = *(ip + j)
+					if dj < d || dj == d && ij <= id { break }
+					*(dp + j + 1) = dj
+					*(ip + j + 1) = ij
+					j -= 1
+				}
+				*(dp + j + 1) = d
+				*(ip + j + 1) = id
+				i += 1
+			}
 		}
-		dists[j + 1] = d
-		ids[j + 1] = id
-		i += 1
 	}
 }
 
