@@ -29,11 +29,12 @@ def HnswIndex {
 		let uBaseSlice = self.upperBase.AsSlice()
 		let uDegSlice = self.upperDeg.AsSlice()
 		let uAdjSlice = self.upperAdj.AsSlice()
-		// SAFETY: all slices are non-resized during this loop; node IDs < nodeCount and
-		// (node * dim + dim) <= dataSlice.Len(), validated by Insert invariants.
 		fixed (qSlice, dataSlice, visMarks) {
 			fixed (l0DegSlice, l0AdjSlice, uBaseSlice) {
 				fixed (uDegSlice, uAdjSlice) {
+					// SAFETY: all slices are pinned and non-resized during this loop; node IDs < nodeCount,
+					// neighbor indices and adjacency slots stay in bounds, and (node * dim + dim) <= dataSlice.Len()
+					// per SearchLayerInsert and Insert invariants.
 					unsafe {
 						let pq = qSlice.AsPtr()
 						let pd = dataSlice.AsPtr()

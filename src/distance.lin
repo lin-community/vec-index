@@ -72,6 +72,7 @@ fun DotF32AtScalar(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64)
 /// Caller must guarantee `pa[0..dim]` and `pb[0..dim]` are valid, pinned, readable ranges.
 @NoGC
 @Inline
+// SAFETY: callers must ensure `pa[0..dim]` and `pb[0..dim]` are valid, pinned, readable ranges.
 unsafe fun DotF32PtrSimd4(pa: *F32, pb: *F32, dim: I64) -> F32 {
 	var acc0 = simd.F32x4.Zero()
 	var acc1 = simd.F32x4.Zero()
@@ -208,6 +209,7 @@ fun L2SqF32AtScalar(a: Slice[F32], aOff: I64, b: Slice[F32], bOff: I64, dim: I64
 /// Caller must guarantee `pa[0..dim]` and `pb[0..dim]` are valid, pinned, readable ranges.
 @NoGC
 @Inline
+// SAFETY: callers must ensure `pa[0..dim]` and `pb[0..dim]` are valid, pinned, readable ranges.
 unsafe fun L2SqF32PtrSimd4(pa: *F32, pb: *F32, dim: I64) -> F32 {
 	var acc0 = simd.F32x4.Zero()
 	var acc1 = simd.F32x4.Zero()
