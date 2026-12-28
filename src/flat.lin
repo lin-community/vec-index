@@ -227,20 +227,60 @@ def FlatIndex {
 		let hasFilter = filter.Len() > 0
 		var heap = DistMaxHeap.WithCapacity(cap)
 		let n = self.ids.Len()
-		var i: I64 = 0
-		for i < n {
-			if !self.deleted[i] {
-				if !hasFilter || MatchesFilter(self.metas[i], filter) {
-					let d = self.DistSlot(qSlice, qZero, qSum, i, dataSlice, f16Slice, codeSlice)
-					if heap.Len() < cap {
-						heap.Push(d, i as I32)
-					} else if d < heap.PeekDist() {
-						_ = heap.Pop()
-						heap.Push(d, i as I32)
+		let dim = self.dim
+		if !hasFilter && !self.useSq8 && !self.useF16 && UseSimdF32x4() && !UseSimdF32x8() &&
+				dim > 0 && qSlice.Len() >= dim && dataSlice.Len() >= n * dim {
+			let isCosine = self.metric == .Cosine
+			let isL2 = self.metric == .L2
+			let delSlice = self.deleted.AsSlice()
+			let zeroSlice = self.isZero.AsSlice()
+			fixed (qSlice, dataSlice, delSlice, zeroSlice) {
+				// SAFETY: `qSlice.Len() >= dim`, `dataSlice.Len() >= n * dim`, and `delSlice`/`zeroSlice` have length `n`.
+				unsafe {
+					let pq = qSlice.AsPtr()
+					let pd = dataSlice.AsPtr()
+					let dp = delSlice.AsPtr()
+					let zp = zeroSlice.AsPtr()
+					var i: I64 = 0
+					for i < n {
+						if !(*(dp + i)) {
+							let pVec = pd + i * dim
+							let d = if isL2 {
+								L2SqF32PtrSimd4(pq, pVec, dim)
+							} else if isCosine {
+								if qZero || *(zp + i) {
+									1.0 as F32
+								} else {
+									1.0 as F32 - DotF32PtrSimd4(pq, pVec, dim)
+								}
+							} else {
+								0.0 as F32 - DotF32PtrSimd4(pq, pVec, dim)
+							}
+							if heap.Len() < cap {
+								heap.Push(d, i as I32)
+							} else if d < heap.PeekDist() {
+								heap.ReplaceTop(d, i as I32)
+							}
+						}
+						i += 1
 					}
 				}
 			}
-			i += 1
+		} else {
+			var i: I64 = 0
+			for i < n {
+				if !self.deleted[i] {
+					if !hasFilter || MatchesFilter(self.metas[i], filter) {
+						let d = self.DistSlot(qSlice, qZero, qSum, i, dataSlice, f16Slice, codeSlice)
+						if heap.Len() < cap {
+							heap.Push(d, i as I32)
+						} else if d < heap.PeekDist() {
+							heap.ReplaceTop(d, i as I32)
+						}
+					}
+				}
+				i += 1
+			}
 		}
 		.Ok(DrainHeapToHits(var heap, self.ids, self.metas))
 	}

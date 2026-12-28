@@ -9,23 +9,72 @@ import core.simd
 /// `qSum` must equal `SumF32(query)`.
 @NoGC
 pub fun DotSq8F32At(query: Slice[F32], codes: Slice[U8], cOff: I64, dim: I64, vmin: F32, scale: F32, qSum: F32) -> F32 {
-	var s0: F32 = 0.0 as F32
-	var s1: F32 = 0.0 as F32
-	var s2: F32 = 0.0 as F32
-	var s3: F32 = 0.0 as F32
-	var i: I64 = 0
-	let limit = dim - (dim & 3)
-	for i < limit {
-		s0 += query[i] * codes[cOff + i] as I64 as F32
-		s1 += query[i + 1] * codes[cOff + i + 1] as I64 as F32
-		s2 += query[i + 2] * codes[cOff + i + 2] as I64 as F32
-		s3 += query[i + 3] * codes[cOff + i + 3] as I64 as F32
-		i += 4
+	if dim <= 0 || cOff < 0 || cOff > codes.Len() || dim > codes.Len() - cOff || dim > query.Len() {
+		var acc: F32 = 0.0 as F32
+		var i: I64 = 0
+		for i < dim {
+			acc += query[i] * codes[cOff + i] as I64 as F32
+			i += 1
+		}
+		return vmin * qSum + scale * acc
 	}
-	var acc = s0 + s1 + (s2 + s3)
-	for i < dim {
-		acc += query[i] * codes[cOff + i] as I64 as F32
-		i += 1
+	var acc: F32 = 0.0 as F32
+	fixed (query, codes) {
+		// SAFETY: overflow-safe subtraction checks prove `dim <= query.Len()` and `cOff + dim <= codes.Len()`.
+		unsafe {
+			let pq = query.AsPtr()
+			let pc = codes.AsPtr() + cOff
+			var i: I64 = 0
+			if UseSimdF32x4() {
+				var vAcc0 = simd.F32x4.Zero()
+				var vAcc1 = simd.F32x4.Zero()
+				for dim - i >= 8 {
+					let c0 = simd.F32x4.New(
+						*(pc + i) as I64 as F32,
+						*(pc + i + 1) as I64 as F32,
+						*(pc + i + 2) as I64 as F32,
+						*(pc + i + 3) as I64 as F32,
+					)
+					let c1 = simd.F32x4.New(
+						*(pc + i + 4) as I64 as F32,
+						*(pc + i + 5) as I64 as F32,
+						*(pc + i + 6) as I64 as F32,
+						*(pc + i + 7) as I64 as F32,
+					)
+					vAcc0 = simd.F32x4.Load(pq + i).Fma(c0, vAcc0)
+					vAcc1 = simd.F32x4.Load(pq + i + 4).Fma(c1, vAcc1)
+					i += 8
+				}
+				for dim - i >= 4 {
+					let c0 = simd.F32x4.New(
+						*(pc + i) as I64 as F32,
+						*(pc + i + 1) as I64 as F32,
+						*(pc + i + 2) as I64 as F32,
+						*(pc + i + 3) as I64 as F32,
+					)
+					vAcc0 = simd.F32x4.Load(pq + i).Fma(c0, vAcc0)
+					i += 4
+				}
+				acc = vAcc0.Add(vAcc1).Sum()
+			} else {
+				var s0: F32 = 0.0 as F32
+				var s1: F32 = 0.0 as F32
+				var s2: F32 = 0.0 as F32
+				var s3: F32 = 0.0 as F32
+				for dim - i >= 4 {
+					s0 += *(pq + i) * *(pc + i) as I64 as F32
+					s1 += *(pq + i + 1) * *(pc + i + 1) as I64 as F32
+					s2 += *(pq + i + 2) * *(pc + i + 2) as I64 as F32
+					s3 += *(pq + i + 3) * *(pc + i + 3) as I64 as F32
+					i += 4
+				}
+				acc = s0 + s1 + (s2 + s3)
+			}
+			for i < dim {
+				acc += *(pq + i) * *(pc + i) as I64 as F32
+				i += 1
+			}
+		}
 	}
 	vmin * qSum + scale * acc
 }
@@ -33,28 +82,83 @@ pub fun DotSq8F32At(query: Slice[F32], codes: Slice[U8], cOff: I64, dim: I64, vm
 /// Asymmetric squared L2 distance between an `F32` query slice and an SQ8-encoded vector.
 @NoGC
 pub fun L2SqSq8F32At(query: Slice[F32], codes: Slice[U8], cOff: I64, dim: I64, vmin: F32, scale: F32) -> F32 {
-	var s0: F32 = 0.0 as F32
-	var s1: F32 = 0.0 as F32
-	var s2: F32 = 0.0 as F32
-	var s3: F32 = 0.0 as F32
-	var i: I64 = 0
-	let limit = dim - (dim & 3)
-	for i < limit {
-		let d0 = query[i] - (vmin + scale * codes[cOff + i] as I64 as F32)
-		let d1 = query[i + 1] - (vmin + scale * codes[cOff + i + 1] as I64 as F32)
-		let d2 = query[i + 2] - (vmin + scale * codes[cOff + i + 2] as I64 as F32)
-		let d3 = query[i + 3] - (vmin + scale * codes[cOff + i + 3] as I64 as F32)
-		s0 += d0 * d0
-		s1 += d1 * d1
-		s2 += d2 * d2
-		s3 += d3 * d3
-		i += 4
+	if dim <= 0 || cOff < 0 || cOff > codes.Len() || dim > codes.Len() - cOff || dim > query.Len() {
+		var sum: F32 = 0.0 as F32
+		var i: I64 = 0
+		for i < dim {
+			let d = query[i] - (vmin + scale * codes[cOff + i] as I64 as F32)
+			sum += d * d
+			i += 1
+		}
+		return sum
 	}
-	var sum = s0 + s1 + (s2 + s3)
-	for i < dim {
-		let d = query[i] - (vmin + scale * codes[cOff + i] as I64 as F32)
-		sum += d * d
-		i += 1
+	var sum: F32 = 0.0 as F32
+	fixed (query, codes) {
+		// SAFETY: overflow-safe subtraction checks prove `dim <= query.Len()` and `cOff + dim <= codes.Len()`.
+		unsafe {
+			let pq = query.AsPtr()
+			let pc = codes.AsPtr() + cOff
+			var i: I64 = 0
+			if UseSimdF32x4() {
+				let vMin = simd.F32x4.Splat(vmin)
+				let vScale = simd.F32x4.Splat(scale)
+				var vAcc0 = simd.F32x4.Zero()
+				var vAcc1 = simd.F32x4.Zero()
+				for dim - i >= 8 {
+					let c0 = simd.F32x4.New(
+						*(pc + i) as I64 as F32,
+						*(pc + i + 1) as I64 as F32,
+						*(pc + i + 2) as I64 as F32,
+						*(pc + i + 3) as I64 as F32,
+					)
+					let c1 = simd.F32x4.New(
+						*(pc + i + 4) as I64 as F32,
+						*(pc + i + 5) as I64 as F32,
+						*(pc + i + 6) as I64 as F32,
+						*(pc + i + 7) as I64 as F32,
+					)
+					let d0 = simd.F32x4.Load(pq + i).Sub(c0.Fma(vScale, vMin))
+					let d1 = simd.F32x4.Load(pq + i + 4).Sub(c1.Fma(vScale, vMin))
+					vAcc0 = d0.Fma(d0, vAcc0)
+					vAcc1 = d1.Fma(d1, vAcc1)
+					i += 8
+				}
+				for dim - i >= 4 {
+					let c0 = simd.F32x4.New(
+						*(pc + i) as I64 as F32,
+						*(pc + i + 1) as I64 as F32,
+						*(pc + i + 2) as I64 as F32,
+						*(pc + i + 3) as I64 as F32,
+					)
+					let d0 = simd.F32x4.Load(pq + i).Sub(c0.Fma(vScale, vMin))
+					vAcc0 = d0.Fma(d0, vAcc0)
+					i += 4
+				}
+				sum = vAcc0.Add(vAcc1).Sum()
+			} else {
+				var s0: F32 = 0.0 as F32
+				var s1: F32 = 0.0 as F32
+				var s2: F32 = 0.0 as F32
+				var s3: F32 = 0.0 as F32
+				for dim - i >= 4 {
+					let d0 = *(pq + i) - (vmin + scale * *(pc + i) as I64 as F32)
+					let d1 = *(pq + i + 1) - (vmin + scale * *(pc + i + 1) as I64 as F32)
+					let d2 = *(pq + i + 2) - (vmin + scale * *(pc + i + 2) as I64 as F32)
+					let d3 = *(pq + i + 3) - (vmin + scale * *(pc + i + 3) as I64 as F32)
+					s0 += d0 * d0
+					s1 += d1 * d1
+					s2 += d2 * d2
+					s3 += d3 * d3
+					i += 4
+				}
+				sum = s0 + s1 + (s2 + s3)
+			}
+			for i < dim {
+				let d = *(pq + i) - (vmin + scale * *(pc + i) as I64 as F32)
+				sum += d * d
+				i += 1
+			}
+		}
 	}
 	sum
 }
@@ -110,32 +214,55 @@ pub fun DotSq8PairAt(
 	bScale: F32,
 	dim: I64,
 ) -> F32 {
+	if dim <= 0 || aOff < 0 || bOff < 0 || aOff > codes.Len() || bOff > codes.Len() ||
+			dim > codes.Len() - aOff || dim > codes.Len() - bOff {
+		var sumA: I64 = 0
+		var sumB: I64 = 0
+		var sumAB: I64 = 0
+		var i: I64 = 0
+		for i < dim {
+			let av = codes[aOff + i] as I64
+			let bv = codes[bOff + i] as I64
+			sumA += av
+			sumB += bv
+			sumAB += av * bv
+			i += 1
+		}
+		return dim as F32 * aMin * bMin + aMin * bScale * sumB as F32 + bMin * aScale * sumA as F32 +
+			aScale * bScale * sumAB as F32
+	}
 	var sumA: I64 = 0
 	var sumB: I64 = 0
 	var sumAB: I64 = 0
-	var i: I64 = 0
-	let limit = dim - (dim & 3)
-	for i < limit {
-		let a0 = codes[aOff + i] as I64
-		let b0 = codes[bOff + i] as I64
-		let a1 = codes[aOff + i + 1] as I64
-		let b1 = codes[bOff + i + 1] as I64
-		let a2 = codes[aOff + i + 2] as I64
-		let b2 = codes[bOff + i + 2] as I64
-		let a3 = codes[aOff + i + 3] as I64
-		let b3 = codes[bOff + i + 3] as I64
-		sumA += a0 + a1 + a2 + a3
-		sumB += b0 + b1 + b2 + b3
-		sumAB += a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
-		i += 4
-	}
-	for i < dim {
-		let av = codes[aOff + i] as I64
-		let bv = codes[bOff + i] as I64
-		sumA += av
-		sumB += bv
-		sumAB += av * bv
-		i += 1
+	fixed (codes) {
+		// SAFETY: overflow-safe subtraction checks prove `aOff + dim <= codes.Len()` and `bOff + dim <= codes.Len()`.
+		unsafe {
+			let pa = codes.AsPtr() + aOff
+			let pb = codes.AsPtr() + bOff
+			var i: I64 = 0
+			for dim - i >= 4 {
+				let a0 = *(pa + i) as I64
+				let b0 = *(pb + i) as I64
+				let a1 = *(pa + i + 1) as I64
+				let b1 = *(pb + i + 1) as I64
+				let a2 = *(pa + i + 2) as I64
+				let b2 = *(pb + i + 2) as I64
+				let a3 = *(pa + i + 3) as I64
+				let b3 = *(pb + i + 3) as I64
+				sumA += a0 + a1 + a2 + a3
+				sumB += b0 + b1 + b2 + b3
+				sumAB += a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
+				i += 4
+			}
+			for i < dim {
+				let av = *(pa + i) as I64
+				let bv = *(pb + i) as I64
+				sumA += av
+				sumB += bv
+				sumAB += av * bv
+				i += 1
+			}
+		}
 	}
 	dim as F32 * aMin * bMin + aMin * bScale * sumB as F32 + bMin * aScale * sumA as F32 +
 		aScale * bScale * sumAB as F32

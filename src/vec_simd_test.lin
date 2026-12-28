@@ -316,3 +316,67 @@ fun TestF16KernelsDifferentialAndIndex(t: ^testing.Test) {
 	t.Assert(recallFlat >= 0.99)
 	t.Assert(recallHnsw >= 0.95)
 }
+
+@Test
+fun TestSq8SimdDifferentialAndValidateBitCheck(t: ^testing.Test) {
+	// Differential check of DotSq8F32At / L2SqSq8F32At / DotSq8PairAt across unaligned dims and offsets.
+	var rng: U64 = 77777u64
+	let dims: List[I64] = [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 128]
+	for dim in dims {
+		let q = MakeRandVec(var rng, dim)
+		let codes = List[U8].WithCapacity(dim * 2 + 11)
+		var i: I64 = 0
+		for i < dim * 2 + 11 {
+			codes.Push((SplitMix64Next(var rng) & 0xFFu64) as U8)
+			i += 1
+		}
+		let vmin = -1.25 as F32
+		let scale = 0.01 as F32
+		let qs = q.AsSlice()
+		let cs = codes.AsSlice()
+		let qSum = SumF32(qs)
+		let cOff: I64 = 3
+		let bOff: I64 = 5 + dim
+
+		var refDot: F64 = 0.0
+		var refL2: F64 = 0.0
+		var refSumA: I64 = 0
+		var refSumB: I64 = 0
+		var refSumAB: I64 = 0
+		i = 0
+		for i < dim {
+			let av = cs[cOff + i] as I64
+			let bv = cs[bOff + i] as I64
+			refDot += qs[i] as F64 * av as F64
+			let d = qs[i] as F64 - (vmin as F64 + scale as F64 * av as F64)
+			refL2 += d * d
+			refSumA += av
+			refSumB += bv
+			refSumAB += av * bv
+			i += 1
+		}
+		let wantDot = vmin as F64 * qSum as F64 + scale as F64 * refDot
+		let gotDot = DotSq8F32At(qs, cs, cOff, dim, vmin, scale, qSum)
+		CheckCloseF32(t, gotDot, wantDot, dim as F64 + 1.0, 1e-4, 1e-4)
+
+		let gotL2 = L2SqSq8F32At(qs, cs, cOff, dim, vmin, scale)
+		CheckCloseF32(t, gotL2, refL2, dim as F64 + 1.0, 1e-4, 1e-4)
+
+		let wantPair = dim as F64 * vmin as F64 * vmin as F64 + vmin as F64 * scale as F64 * refSumB as F64 +
+			vmin as F64 * scale as F64 * refSumA as F64 +
+			scale as F64 * scale as F64 * refSumAB as F64
+		let gotPair = DotSq8PairAt(cs, cOff, vmin, scale, bOff, vmin, scale, dim)
+		CheckCloseF32(t, gotPair, wantPair, dim as F64 + 1.0, 1e-4, 1e-4)
+	}
+
+	// ValidateVectorCode bit-check rejects NaN, +Inf, -Inf and dim mismatch.
+	let okVec: List[F32] = [0.0 as F32, -1.5 as F32, 3.25 as F32, -0.0 as F32]
+	t.Equal(ValidateVectorCode(okVec.AsSlice(), 4), 0)
+	t.Equal(ValidateVectorCode(okVec.AsSlice(), 3), 1)
+	let nanVec: List[F32] = [1.0 as F32, (0.0 / 0.0) as F32]
+	t.Equal(ValidateVectorCode(nanVec.AsSlice(), 2), 2)
+	let infVec: List[F32] = [1.0 as F32, (1.0 / 0.0) as F32]
+	t.Equal(ValidateVectorCode(infVec.AsSlice(), 2), 2)
+	let negInfVec: List[F32] = [(-1.0 / 0.0) as F32, 0.0 as F32]
+	t.Equal(ValidateVectorCode(negInfVec.AsSlice(), 2), 2)
+}
