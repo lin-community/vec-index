@@ -2,7 +2,18 @@
 
 def HnswIndex {
 	/// Greedy single-candidate descent on one layer.
-	fun GreedyLayer(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, start: I32, startDist: F32, layer: I32, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) -> struct(I32, F32) {
+	fun GreedyLayer(
+		self,
+		qSlice: Slice[F32],
+		qZero: Bool,
+		qSum: F32,
+		start: I32,
+		startDist: F32,
+		layer: I32,
+		dataSlice: Slice[F32],
+		f16Slice: Slice[F16],
+		codeSlice: Slice[U8],
+	) -> struct(I32, F32) {
 		var curr = start
 		var currDist = startDist
 		var improved = true
@@ -12,7 +23,11 @@ def HnswIndex {
 			let base = self.NeighborOffset(curr, layer)
 			var i: I64 = 0
 			for i < deg {
-				let nb = if layer == 0 { self.l0Adj[base + i] } else { self.upperAdj[base + i] }
+				let nb = if layer == 0 {
+					self.l0Adj[base + i]
+				} else {
+					self.upperAdj[base + i]
+				}
 				let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, f16Slice, codeSlice)
 				if d < currDist {
 					curr = nb
@@ -26,7 +41,19 @@ def HnswIndex {
 	}
 
 	/// Read-only beam search on `layer` returning a `DistMaxHeap` of up to `ef` closest candidates.
-	fun SearchLayer(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, entry: I32, entryDist: F32, ef: I64, layer: I32, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) -> DistMaxHeap {
+	fun SearchLayer(
+		self,
+		qSlice: Slice[F32],
+		qZero: Bool,
+		qSum: F32,
+		entry: I32,
+		entryDist: F32,
+		ef: I64,
+		layer: I32,
+		dataSlice: Slice[F32],
+		f16Slice: Slice[F16],
+		codeSlice: Slice[U8],
+	) -> DistMaxHeap {
 		let visCap = if ef * 8 > 512 { ef * 8 } else { 512 }
 		var vis = VisitedSet.WithCapacity(visCap)
 		_ = vis.Insert(entry)
@@ -38,12 +65,18 @@ def HnswIndex {
 			let cur = cands.Pop()
 			let curDist = cur.0
 			let curId = cur.1
-			if res.Len() >= ef && curDist > res.PeekDist() { break }
+			if res.Len() >= ef && curDist > res.PeekDist() {
+				break
+			}
 			let deg = self.NeighborDeg(curId, layer)
 			let base = self.NeighborOffset(curId, layer)
 			var i: I64 = 0
 			for i < deg {
-				let nb = if layer == 0 { self.l0Adj[base + i] } else { self.upperAdj[base + i] }
+				let nb = if layer == 0 {
+					self.l0Adj[base + i]
+				} else {
+					self.upperAdj[base + i]
+				}
 				if vis.Insert(nb) {
 					let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, f16Slice, codeSlice)
 					if res.Len() < ef || d < res.PeekDist() {
@@ -69,8 +102,14 @@ def HnswIndex {
 		if vcode == 2 {
 			return .Err(VecError.New(.InvalidVector, "query contains NaN or Inf"))
 		}
-		if k <= 0 || self.liveCount == 0 || self.entryPoint < 0 { return .Ok([]) }
-		let cap = if k < self.liveCount { k } else { self.liveCount }
+		if k <= 0 || self.liveCount == 0 || self.entryPoint < 0 {
+			return .Ok([])
+		}
+		let cap = if k < self.liveCount {
+			k
+		} else {
+			self.liveCount
+		}
 		var qSlice = query
 		var qZero = false
 		let normBuf = List[F32].WithCapacity(self.dim)
@@ -78,7 +117,11 @@ def HnswIndex {
 			qZero = NormalizeAppend(query, normBuf, self.dim)
 			qSlice = normBuf.AsSlice()
 		}
-		let qSum = if self.useSq8 { SumF32(qSlice) } else { 0.0 as F32 }
+		let qSum = if self.useSq8 {
+			SumF32(qSlice)
+		} else {
+			0.0 as F32
+		}
 		let dataSlice = self.data.AsSlice()
 		let f16Slice = self.f16Data.AsSlice()
 		let codeSlice = self.codes.AsSlice()
@@ -94,7 +137,11 @@ def HnswIndex {
 			lc -= 1
 		}
 
-		var ef = if self.efSearch > cap { self.efSearch } else { cap }
+		var ef = if self.efSearch > cap {
+			self.efSearch
+		} else {
+			cap
+		}
 		if hasFilter {
 			let expanded = if ef * 2 > cap * 4 { ef * 2 } else { cap * 4 }
 			ef = expanded

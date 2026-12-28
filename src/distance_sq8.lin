@@ -1,7 +1,6 @@
 //! SQ8 scalar quantization kernels (`DotSq8*`, `L2SqSq8*`, `Sq8EncodeAppend`, `Sq8Dequant`)
 //! and L2 normalization helper (`NormalizeAppend`).
 
-import core.cpu
 import core.math
 import core.simd
 
@@ -62,7 +61,16 @@ pub fun L2SqSq8F32At(query: Slice[F32], codes: Slice[U8], cOff: I64, dim: I64, v
 
 /// Symmetric squared L2 distance between two SQ8-encoded vectors (4-way unrolled).
 @NoGC
-pub fun L2SqSq8PairAt(codes: Slice[U8], aOff: I64, aMin: F32, aScale: F32, bOff: I64, bMin: F32, bScale: F32, dim: I64) -> F32 {
+pub fun L2SqSq8PairAt(
+	codes: Slice[U8],
+	aOff: I64,
+	aMin: F32,
+	aScale: F32,
+	bOff: I64,
+	bMin: F32,
+	bScale: F32,
+	dim: I64,
+) -> F32 {
 	var s0: F32 = 0.0 as F32
 	var s1: F32 = 0.0 as F32
 	var s2: F32 = 0.0 as F32
@@ -92,7 +100,16 @@ pub fun L2SqSq8PairAt(codes: Slice[U8], aOff: I64, aMin: F32, aScale: F32, bOff:
 
 /// Symmetric dot product between two SQ8-encoded vectors using exact integer accumulation.
 @NoGC
-pub fun DotSq8PairAt(codes: Slice[U8], aOff: I64, aMin: F32, aScale: F32, bOff: I64, bMin: F32, bScale: F32, dim: I64) -> F32 {
+pub fun DotSq8PairAt(
+	codes: Slice[U8],
+	aOff: I64,
+	aMin: F32,
+	aScale: F32,
+	bOff: I64,
+	bMin: F32,
+	bScale: F32,
+	dim: I64,
+) -> F32 {
 	var sumA: I64 = 0
 	var sumB: I64 = 0
 	var sumAB: I64 = 0
@@ -120,7 +137,8 @@ pub fun DotSq8PairAt(codes: Slice[U8], aOff: I64, aMin: F32, aScale: F32, bOff: 
 		sumAB += av * bv
 		i += 1
 	}
-	dim as F32 * aMin * bMin + aMin * bScale * sumB as F32 + bMin * aScale * sumA as F32 + aScale * bScale * sumAB as F32
+	dim as F32 * aMin * bMin + aMin * bScale * sumB as F32 + bMin * aScale * sumA as F32 +
+		aScale * bScale * sumAB as F32
 }
 
 /// Quantizes `src[0..dim]` into `U8` codes `[0..255]` using affine min-max scaling
@@ -128,7 +146,9 @@ pub fun DotSq8PairAt(codes: Slice[U8], aOff: I64, aMin: F32, aScale: F32, bOff: 
 ///
 /// Returns `(minVal, scale)` such that `dequant(code) = minVal + scale * code`.
 pub fun Sq8EncodeAppend(src: Slice[F32], dst: List[U8], dim: I64) -> struct(F32, F32) {
-	if dim <= 0 { return .(0.0 as F32, 0.0 as F32) }
+	if dim <= 0 {
+		return .(0.0 as F32, 0.0 as F32)
+	}
 	var vmin = src[0]
 	var vmax = src[0]
 	var i: I64 = 1

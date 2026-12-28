@@ -29,14 +29,14 @@ fun U32BitsToF32(b: U32) -> F32 {
 
 fun PutU16LE(dst: List[U8], v: U16) {
 	dst.Push((v & 0xFFu16) as U8)
-	dst.Push((v >> 8u16 & 0xFFu16) as U8)
+	dst.Push(((v >> 8u16) & 0xFFu16) as U8)
 }
 
 fun PutU32LE(dst: List[U8], v: U32) {
 	dst.Push((v & 0xFFu32) as U8)
-	dst.Push((v >> 8u32 & 0xFFu32) as U8)
-	dst.Push((v >> 16u32 & 0xFFu32) as U8)
-	dst.Push((v >> 24u32 & 0xFFu32) as U8)
+	dst.Push(((v >> 8u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 16u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 24u32) & 0xFFu32) as U8)
 }
 
 fun PutU64LE(dst: List[U8], v: U64) {
@@ -82,24 +82,31 @@ def BufReader {
 	}
 
 	fun ReadU8(var self) -> U8 ! VecError {
-		if self.Rem() < 1 { return .Err(VecError.New(.Corrupt, "unexpected EOF")) }
+		if self.Rem() < 1 {
+			return .Err(VecError.New(.Corrupt, "unexpected EOF"))
+		}
 		let v = self.data[self.pos]
 		self.pos += 1
 		.Ok(v)
 	}
 
 	fun ReadU16LE(var self) -> U16 ! VecError {
-		if self.Rem() < 2 { return .Err(VecError.New(.Corrupt, "unexpected EOF")) }
+		if self.Rem() < 2 {
+			return .Err(VecError.New(.Corrupt, "unexpected EOF"))
+		}
 		let p = self.pos
-		let v = self.data[p] as U16 | self.data[p + 1] as U16 << 8u16
+		let v = (self.data[p] as U16) | ((self.data[p + 1] as U16) << 8u16)
 		self.pos += 2
 		.Ok(v)
 	}
 
 	fun ReadU32LE(var self) -> U32 ! VecError {
-		if self.Rem() < 4 { return .Err(VecError.New(.Corrupt, "unexpected EOF")) }
+		if self.Rem() < 4 {
+			return .Err(VecError.New(.Corrupt, "unexpected EOF"))
+		}
 		let p = self.pos
-		let v = self.data[p] as U32 | self.data[p + 1] as U32 << 8u32 | self.data[p + 2] as U32 << 16u32 | self.data[p + 3] as U32 << 24u32
+		let v = (self.data[p] as U32) | ((self.data[p + 1] as U32) << 8u32) |
+			((self.data[p + 2] as U32) << 16u32) | ((self.data[p + 3] as U32) << 24u32)
 		self.pos += 4
 		.Ok(v)
 	}
@@ -107,7 +114,7 @@ def BufReader {
 	fun ReadU64LE(var self) -> U64 ! VecError {
 		let lo = try self.ReadU32LE()
 		let hi = try self.ReadU32LE()
-		.Ok(lo as U64 | hi as U64 << 32u64)
+		.Ok((lo as U64) | ((hi as U64) << 32u64))
 	}
 
 	fun ReadI32LE(var self) -> I32 ! VecError {
@@ -158,8 +165,14 @@ fun MetricToU8(m: Metric) -> U8 {
 }
 
 fun U8ToMetric(b: U8) -> Metric ! VecError {
-	if b == 0u8 { return .Ok(.Cosine) }
-	if b == 1u8 { return .Ok(.L2) }
-	if b == 2u8 { return .Ok(.Dot) }
+	if b == 0u8 {
+		return .Ok(.Cosine)
+	}
+	if b == 1u8 {
+		return .Ok(.L2)
+	}
+	if b == 2u8 {
+		return .Ok(.Dot)
+	}
 	.Err(VecError.New(.Corrupt, "unknown metric code"))
 }

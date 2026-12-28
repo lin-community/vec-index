@@ -191,9 +191,9 @@ fun TestAdversarialCorruptSnapshots(t: ^testing.Test) {
 	trailBuf.Push(0xAAu8)
 	let tcrc = hash.Crc32(trailBuf.AsSlice()[10..trailBuf.Len()])
 	trailBuf[6] = (tcrc & 0xFFu32) as U8
-	trailBuf[7] = (tcrc >> 8u32 & 0xFFu32) as U8
-	trailBuf[8] = (tcrc >> 16u32 & 0xFFu32) as U8
-	trailBuf[9] = (tcrc >> 24u32 & 0xFFu32) as U8
+	trailBuf[7] = ((tcrc >> 8u32) & 0xFFu32) as U8
+	trailBuf[8] = ((tcrc >> 16u32) & 0xFFu32) as U8
+	trailBuf[9] = ((tcrc >> 24u32) & 0xFFu32) as U8
 	let trailPath = path.Path.New(dir).Join("trail.lvec").AsString()
 	t.AssertOk(fs.WriteBytes(trailPath, trailBuf.AsSlice()))
 	let eTrail = t.AssertErr(FlatIndex.Load(trailPath))
@@ -207,9 +207,9 @@ fun TestAdversarialCorruptSnapshots(t: ^testing.Test) {
 	badFlagsBuf[16] = 3u8
 	let fcrc = hash.Crc32(badFlagsBuf.AsSlice()[10..badFlagsBuf.Len()])
 	badFlagsBuf[6] = (fcrc & 0xFFu32) as U8
-	badFlagsBuf[7] = (fcrc >> 8u32 & 0xFFu32) as U8
-	badFlagsBuf[8] = (fcrc >> 16u32 & 0xFFu32) as U8
-	badFlagsBuf[9] = (fcrc >> 24u32 & 0xFFu32) as U8
+	badFlagsBuf[7] = ((fcrc >> 8u32) & 0xFFu32) as U8
+	badFlagsBuf[8] = ((fcrc >> 16u32) & 0xFFu32) as U8
+	badFlagsBuf[9] = ((fcrc >> 24u32) & 0xFFu32) as U8
 	let badFlagsPath = path.Path.New(dir).Join("bad_flags.lvec").AsString()
 	t.AssertOk(fs.WriteBytes(badFlagsPath, badFlagsBuf.AsSlice()))
 	let eBadFlags = t.AssertErr(FlatIndex.Load(badFlagsPath))

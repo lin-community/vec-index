@@ -162,11 +162,22 @@ def HnswIndex {
 		lvl
 	}
 
-	fun DistQuerySlot(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, slot: I64, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) -> F32 {
+	fun DistQuerySlot(
+		self,
+		qSlice: Slice[F32],
+		qZero: Bool,
+		qSum: F32,
+		slot: I64,
+		dataSlice: Slice[F32],
+		f16Slice: Slice[F16],
+		codeSlice: Slice[U8],
+	) -> F32 {
 		let base = slot * self.dim
 		match self.metric {
 			.Cosine => {
-				if qZero || self.isZero[slot] { return 1.0 as F32 }
+				if qZero || self.isZero[slot] {
+					return 1.0 as F32
+				}
 				let dot = if self.useSq8 {
 					DotSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot], qSum)
 				} else if self.useF16 {
@@ -203,9 +214,20 @@ def HnswIndex {
 		let bOff = b * self.dim
 		match self.metric {
 			.Cosine => {
-				if self.isZero[a] || self.isZero[b] { return 1.0 as F32 }
+				if self.isZero[a] || self.isZero[b] {
+					return 1.0 as F32
+				}
 				let dot = if self.useSq8 {
-					DotSq8PairAt(codeSlice, aOff, self.sq8Min[a], self.sq8Scale[a], bOff, self.sq8Min[b], self.sq8Scale[b], self.dim)
+					DotSq8PairAt(
+						codeSlice,
+						aOff,
+						self.sq8Min[a],
+						self.sq8Scale[a],
+						bOff,
+						self.sq8Min[b],
+						self.sq8Scale[b],
+						self.dim,
+					)
 				} else if self.useF16 {
 					DotF16PairAt(f16Slice, aOff, bOff, self.dim)
 				} else {
@@ -215,7 +237,16 @@ def HnswIndex {
 			}
 			.L2 => {
 				if self.useSq8 {
-					L2SqSq8PairAt(codeSlice, aOff, self.sq8Min[a], self.sq8Scale[a], bOff, self.sq8Min[b], self.sq8Scale[b], self.dim)
+					L2SqSq8PairAt(
+						codeSlice,
+						aOff,
+						self.sq8Min[a],
+						self.sq8Scale[a],
+						bOff,
+						self.sq8Min[b],
+						self.sq8Scale[b],
+						self.dim,
+					)
 				} else if self.useF16 {
 					L2SqF16PairAt(f16Slice, aOff, bOff, self.dim)
 				} else {
@@ -224,7 +255,16 @@ def HnswIndex {
 			}
 			.Dot => {
 				let dot = if self.useSq8 {
-					DotSq8PairAt(codeSlice, aOff, self.sq8Min[a], self.sq8Scale[a], bOff, self.sq8Min[b], self.sq8Scale[b], self.dim)
+					DotSq8PairAt(
+						codeSlice,
+						aOff,
+						self.sq8Min[a],
+						self.sq8Scale[a],
+						bOff,
+						self.sq8Min[b],
+						self.sq8Scale[b],
+						self.dim,
+					)
 				} else if self.useF16 {
 					DotF16PairAt(f16Slice, aOff, bOff, self.dim)
 				} else {
@@ -311,7 +351,11 @@ def HnswIndex {
 			zeroFlag = NormalizeAppend(vec, self.scratch.normBuf, self.dim)
 			srcToStore = self.scratch.normBuf.AsSlice()
 		}
-		let qSum = if self.useSq8 { SumF32(srcToStore) } else { 0.0 as F32 }
+		let qSum = if self.useSq8 {
+			SumF32(srcToStore)
+		} else {
+			0.0 as F32
+		}
 		if self.useSq8 {
 			let pair = Sq8EncodeAppend(srcToStore, self.codes, self.dim)
 			self.sq8Min.Push(pair.0)
@@ -385,10 +429,26 @@ def HnswIndex {
 			lc -= 1
 		}
 
-		let topLink = if level < self.maxLevel { level } else { self.maxLevel }
+		let topLink = if level < self.maxLevel {
+			level
+		} else {
+			self.maxLevel
+		}
 		lc = topLink
 		for lc >= 0 {
-			self.SearchLayerInsert(srcToStore, zeroFlag, qSum, curr, currDist, self.efConstruction, lc, useSimd4, dataSlice, f16Slice, codeSlice)
+			self.SearchLayerInsert(
+				srcToStore,
+				zeroFlag,
+				qSum,
+				curr,
+				currDist,
+				self.efConstruction,
+				lc,
+				useSimd4,
+				dataSlice,
+				f16Slice,
+				codeSlice,
+			)
 			// Pop max-heap backwards directly into ascending order (eliminates SortPairsAsc).
 			let rLen = self.scratch.res.Len()
 			self.scratch.candDists.Clear()
@@ -408,7 +468,20 @@ def HnswIndex {
 			}
 			let mMax = if lc == 0 { self.mMax0 } else { self.m }
 			// HNSW Algorithm 1: forward selection picks up to `M` neighbors; reverse edges fill up to `mMax`.
-			self.SelectHeuristicSorted(self.scratch.candDists, self.scratch.candIds, self.m, self.scratch.selected, self.scratch.selectedDists, true, self.scratch.discarded, self.scratch.discardedDists, useSimd4, dataSlice, f16Slice, codeSlice)
+			self.SelectHeuristicSorted(
+				self.scratch.candDists,
+				self.scratch.candIds,
+				self.m,
+				self.scratch.selected,
+				self.scratch.selectedDists,
+				true,
+				self.scratch.discarded,
+				self.scratch.discardedDists,
+				useSimd4,
+				dataSlice,
+				f16Slice,
+				codeSlice,
+			)
 			self.SetNeighborsWithDist(slot, lc, self.scratch.selected, self.scratch.selectedDists)
 			var bestNext = curr
 			var bestNextDist = currDist
@@ -457,7 +530,20 @@ def HnswIndex {
 					self.scratch.nbIds.Push(slot)
 					self.scratch.nbDists.Push(dSlotNb)
 					SortPairsAsc(self.scratch.nbDists, self.scratch.nbIds)
-					self.SelectHeuristicSorted(self.scratch.nbDists, self.scratch.nbIds, mMax, self.scratch.candIds, self.scratch.candDists, true, self.scratch.discarded, self.scratch.discardedDists, useSimd4, dataSlice, f16Slice, codeSlice)
+					self.SelectHeuristicSorted(
+						self.scratch.nbDists,
+						self.scratch.nbIds,
+						mMax,
+						self.scratch.candIds,
+						self.scratch.candDists,
+						true,
+						self.scratch.discarded,
+						self.scratch.discardedDists,
+						useSimd4,
+						dataSlice,
+						f16Slice,
+						codeSlice,
+					)
 					self.SetNeighborsWithDist(nb, lc, self.scratch.candIds, self.scratch.candDists)
 				}
 				si += 1
@@ -479,7 +565,9 @@ def HnswIndex {
 		match self.idToSlot.Get(id) {
 			.Some(slot) => {
 				let idx = slot as I64
-				if self.deleted[idx] { return false }
+				if self.deleted[idx] {
+					return false
+				}
 				self.deleted[idx] = true
 				self.liveCount -= 1
 				true

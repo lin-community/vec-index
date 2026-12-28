@@ -78,7 +78,9 @@ fun ValidateDimAndLimits(dim: I64, limits: VecLimits) -> Unit ! VecError {
 	if limits.maxDim <= 0 || limits.maxVectors <= 0 {
 		return .Err(VecError.New(.LimitExceeded, "limits must be positive"))
 	}
-	if dim <= 0 { return .Err(VecError.New(.DimMismatch, "dim must be positive")) }
+	if dim <= 0 {
+		return .Err(VecError.New(.DimMismatch, "dim must be positive"))
+	}
 	if dim > limits.maxDim {
 		return .Err(VecError.New(.LimitExceeded, "dim exceeds maxDim"))
 	}
@@ -94,11 +96,15 @@ fun CloneMeta(src: Map[String, String]) -> Map[String, String] {
 }
 
 fun MatchesFilter(meta: Map[String, String], filter: Map[String, String]) -> Bool {
-	if filter.Len() == 0 { return true }
+	if filter.Len() == 0 {
+		return true
+	}
 	for k, want in filter {
 		match meta.Get(k) {
 			.Some(got) => {
-				if got != want { return false }
+				if got != want {
+					return false
+				}
 			}
 			.None => return false
 		}

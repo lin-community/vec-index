@@ -2,15 +2,14 @@
 
 @file:When(BuildTarget.IS_TEST)
 
-import core.math
 import std.testing
 
 fun TestRngNext(var s: U64) -> U64 {
 	s += 0x9e3779b97f4a7c15u64
 	var z = s
-	z = (z ^ z >> 30u64) * 0xbf58476d1ce4e5b9u64
-	z = (z ^ z >> 27u64) * 0x94d049bb133111ebu64
-	z ^ z >> 31u64
+	z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+	z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+	z ^ (z >> 31u64)
 }
 
 fun TestRandF32(var s: U64) -> F32 {
@@ -29,7 +28,14 @@ fun MakeRandVec(var rng: U64, dim: I64) -> List[F32] {
 	v
 }
 
-fun MakeClusteredVec(var rng: U64, centers: List[F32], numCenters: I64, dim: I64, centerIdx: I64, noise: F32) -> List[F32] {
+fun MakeClusteredVec(
+	var rng: U64,
+	centers: List[F32],
+	numCenters: I64,
+	dim: I64,
+	centerIdx: I64,
+	noise: F32,
+) -> List[F32] {
 	let base = centerIdx % numCenters * dim
 	let v = List[F32].WithCapacity(dim)
 	var i: I64 = 0
@@ -208,7 +214,11 @@ fun TestDistanceKernels(t: ^testing.Test) {
 	var i: I64 = 0
 	for i < 1536 {
 		let dec = Sq8Dequant(codes[i], qp.0, qp.1)
-		let err = if dec > vs[i] { dec - vs[i] } else { vs[i] - dec }
+		let err = if dec > vs[i] {
+			dec - vs[i]
+		} else {
+			vs[i] - dec
+		}
 		if err > maxErr {
 			maxErr = err
 		}
@@ -223,7 +233,7 @@ fun TestDistanceKernels(t: ^testing.Test) {
 @Test
 fun TestFlatAllMetricsDeleteAndFilter(t: ^testing.Test) {
 	// Empty index & k <= 0
-	var fEmpty = t.AssertOk(FlatIndex.New(FlatOptions{ dim: 1; metric: .L2 }))
+	let fEmpty = t.AssertOk(FlatIndex.New(FlatOptions{ dim: 1; metric: .L2 }))
 	let q1: Array[F32, 1] = [1.0 as F32]
 	let sq1 = q1.AsSlice()
 	let eHits = t.AssertOk(fEmpty.Search(sq1, 5))

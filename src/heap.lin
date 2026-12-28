@@ -40,9 +40,11 @@ def DistMinHeap {
 				let dp = dSlice.AsPtr()
 				let ip = iSlice.AsPtr()
 				for i > 0 {
-					let p = i - 1 >> 1
+					let p = (i - 1) >> 1
 					let pd = *(dp + p)
-					if pd <= dist { break }
+					if pd <= dist {
+						break
+					}
 					*(dp + i) = pd
 					*(ip + i) = *(ip + p)
 					i = p
@@ -72,7 +74,9 @@ def DistMinHeap {
 					var i: I64 = 0
 					for true {
 						let l = i * 2 + 1
-						if l >= lastIdx { break }
+						if l >= lastIdx {
+							break
+						}
 						var smallest = l
 						var sd = *(dp + l)
 						let r = l + 1
@@ -83,7 +87,9 @@ def DistMinHeap {
 								sd = rd
 							}
 						}
-						if lastDist <= sd { break }
+						if lastDist <= sd {
+							break
+						}
 						*(dp + i) = sd
 						*(ip + i) = *(ip + smallest)
 						i = smallest
@@ -137,9 +143,11 @@ def DistMaxHeap {
 				let dp = dSlice.AsPtr()
 				let ip = iSlice.AsPtr()
 				for i > 0 {
-					let p = i - 1 >> 1
+					let p = (i - 1) >> 1
 					let pd = *(dp + p)
-					if pd >= dist { break }
+					if pd >= dist {
+						break
+					}
 					*(dp + i) = pd
 					*(ip + i) = *(ip + p)
 					i = p
@@ -153,7 +161,9 @@ def DistMaxHeap {
 	/// Replaces the root (maximum) element with `(dist, id)` in a single sift-down pass.
 	fun ReplaceTop(var self, dist: F32, id: I32) {
 		let n = self.dists.Len()
-		if n <= 0 { return }
+		if n <= 0 {
+			return
+		}
 		let dSlice = self.dists.AsSlice()
 		let iSlice = self.ids.AsSlice()
 		// SAFETY: dSlice.Len() == iSlice.Len() == n > 0; l, r, largest < n.
@@ -164,7 +174,9 @@ def DistMaxHeap {
 				var i: I64 = 0
 				for true {
 					let l = i * 2 + 1
-					if l >= n { break }
+					if l >= n {
+						break
+					}
 					var largest = l
 					var ld = *(dp + l)
 					let r = l + 1
@@ -175,7 +187,9 @@ def DistMaxHeap {
 							ld = rd
 						}
 					}
-					if dist >= ld { break }
+					if dist >= ld {
+						break
+					}
 					*(dp + i) = ld
 					*(ip + i) = *(ip + largest)
 					i = largest
@@ -205,7 +219,9 @@ def DistMaxHeap {
 					var i: I64 = 0
 					for true {
 						let l = i * 2 + 1
-						if l >= lastIdx { break }
+						if l >= lastIdx {
+							break
+						}
 						var largest = l
 						var ld = *(dp + l)
 						let r = l + 1
@@ -216,7 +232,9 @@ def DistMaxHeap {
 								ld = rd
 							}
 						}
-						if lastDist >= ld { break }
+						if lastDist >= ld {
+							break
+						}
 						*(dp + i) = ld
 						*(ip + i) = *(ip + largest)
 						i = largest
@@ -239,7 +257,7 @@ struct VisitedSet {
 
 fun HashNodeId(id: I32) -> I64 {
 	let u = id as I64 as U64
-	(u * 2654435761u64 >> 4u64) as I64
+	((u * 2654435761u64) >> 4u64) as I64
 }
 
 def VisitedSet {
@@ -293,7 +311,9 @@ def VisitedSet {
 		var idx = HashNodeId(id) & m
 		for true {
 			let cur = self.slots[idx]
-			if cur == id { return false }
+			if cur == id {
+				return false
+			}
 			if cur < 0 {
 				self.slots[idx] = id
 				self.count += 1
@@ -309,15 +329,17 @@ def VisitedSet {
 fun SplitMix64Next(var state: U64) -> U64 {
 	state += 0x9e3779b97f4a7c15u64
 	var z = state
-	z = (z ^ z >> 30u64) * 0xbf58476d1ce4e5b9u64
-	z = (z ^ z >> 27u64) * 0x94d049bb133111ebu64
-	z ^ z >> 31u64
+	z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+	z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+	z ^ (z >> 31u64)
 }
 
 /// Sorts parallel `(dists, ids)` arrays ascending by distance (deterministic tie-break by id).
 fun SortPairsAsc(dists: List[F32], ids: List[I32]) {
 	let n = dists.Len()
-	if n <= 1 || ids.Len() != n { return }
+	if n <= 1 || ids.Len() != n {
+		return
+	}
 	let dSlice = dists.AsSlice()
 	let iSlice = ids.AsSlice()
 	// SAFETY: dSlice.Len() == iSlice.Len() == n; all indices stay within [0, n).
@@ -333,7 +355,9 @@ fun SortPairsAsc(dists: List[F32], ids: List[I32]) {
 				for j >= 0 {
 					let dj = *(dp + j)
 					let ij = *(ip + j)
-					if dj < d || dj == d && ij <= id { break }
+					if dj < d || (dj == d && ij <= id) {
+						break
+					}
 					*(dp + j + 1) = dj
 					*(ip + j + 1) = ij
 					j -= 1
@@ -379,7 +403,9 @@ def EpochVisited {
 	/// Marks `id` as visited. Returns `true` if newly visited in the current epoch.
 	fun Insert(var self, id: I32) -> Bool {
 		let idx = id as I64
-		if self.marks[idx] == self.epoch { return false }
+		if self.marks[idx] == self.epoch {
+			return false
+		}
 		self.marks[idx] = self.epoch
 		true
 	}
@@ -423,7 +449,9 @@ def HnswScratch {
 /// Drains a `DistMaxHeap` into ascending `SearchHit` results (best-first).
 fun DrainHeapToHits(var heap: DistMaxHeap, slotIds: List[I64], metas: List[Map[String, String]]) -> List[SearchHit] {
 	let n = heap.Len()
-	if n == 0 { return [] }
+	if n == 0 {
+		return []
+	}
 	let outDists = List[F32].WithCapacity(n)
 	let outSlots = List[I32].WithCapacity(n)
 	var i: I64 = 0

@@ -6,7 +6,15 @@
 
 def HnswIndex {
 	/// Fast-path `SearchLayerInsert` for F32 graphs on targets with `F32x4` SIMD (layer 0 or upper).
-	fun SearchLayerInsertF32Simd4(var self, qSlice: Slice[F32], entry: I32, entryDist: F32, ef: I64, layer: I32, dataSlice: Slice[F32]) {
+	fun SearchLayerInsertF32Simd4(
+		var self,
+		qSlice: Slice[F32],
+		entry: I32,
+		entryDist: F32,
+		ef: I64,
+		layer: I32,
+		dataSlice: Slice[F32],
+	) {
 		let nodeCount = self.ids.Len()
 		let dim = self.dim
 		self.scratch.vis.Prepare(nodeCount)
@@ -48,7 +56,9 @@ def HnswIndex {
 							let cur = self.scratch.cands.Pop()
 							let curDist = cur.0
 							let curId = cur.1
-							if resLen >= ef && curDist > worstDist { break }
+							if resLen >= ef && curDist > worstDist {
+								break
+							}
 							var deg: I64 = 0
 							var adjP: *I32 = l0AdjP
 							if isLayer0 {
@@ -95,8 +105,22 @@ def HnswIndex {
 	}
 
 	/// Runs layer beam search using `self.scratch` (zero per-call heap/visited allocations).
-	fun SearchLayerInsert(var self, qSlice: Slice[F32], qZero: Bool, qSum: F32, entry: I32, entryDist: F32, ef: I64, layer: I32, useSimd4: Bool, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) {
-		if useSimd4 && !self.useSq8 && !self.useF16 && !self.hasAnyZero && !qZero && qSlice.Len() >= self.dim && self.dim > 0 {
+	fun SearchLayerInsert(
+		var self,
+		qSlice: Slice[F32],
+		qZero: Bool,
+		qSum: F32,
+		entry: I32,
+		entryDist: F32,
+		ef: I64,
+		layer: I32,
+		useSimd4: Bool,
+		dataSlice: Slice[F32],
+		f16Slice: Slice[F16],
+		codeSlice: Slice[U8],
+	) {
+		if useSimd4 && !self.useSq8 && !self.useF16 && !self.hasAnyZero && !qZero &&
+				qSlice.Len() >= self.dim && self.dim > 0 {
 			self.SearchLayerInsertF32Simd4(qSlice, entry, entryDist, ef, layer, dataSlice)
 			return
 		}
@@ -112,12 +136,18 @@ def HnswIndex {
 			let cur = self.scratch.cands.Pop()
 			let curDist = cur.0
 			let curId = cur.1
-			if resLen >= ef && curDist > worstDist { break }
+			if resLen >= ef && curDist > worstDist {
+				break
+			}
 			let deg = self.NeighborDeg(curId, layer)
 			let base = self.NeighborOffset(curId, layer)
 			var i: I64 = 0
 			for i < deg {
-				let nb = if layer == 0 { self.l0Adj[base + i] } else { self.upperAdj[base + i] }
+				let nb = if layer == 0 {
+					self.l0Adj[base + i]
+				} else {
+					self.upperAdj[base + i]
+				}
 				if self.scratch.vis.Insert(nb) {
 					let d = self.DistQuerySlot(qSlice, qZero, qSum, nb as I64, dataSlice, f16Slice, codeSlice)
 					if resLen < ef {
@@ -138,7 +168,18 @@ def HnswIndex {
 
 	/// Fast-path Algorithm 4 selection for non-zero F32 graphs with `F32x4` SIMD.
 	/// Uses stack `Array[I32, 256]` for selected IDs (`mMax0 <= 256`) and a single `fixed` pin.
-	fun SelectHeuristicSortedF32Simd4(self, candDists: List[F32], candIds: List[I32], maxConn: I64, outIds: List[I32], outDists: List[F32], saveDists: Bool, discarded: List[I32], discardedDists: List[F32], dataSlice: Slice[F32]) {
+	fun SelectHeuristicSortedF32Simd4(
+		self,
+		candDists: List[F32],
+		candIds: List[I32],
+		maxConn: I64,
+		outIds: List[I32],
+		outDists: List[F32],
+		saveDists: Bool,
+		discarded: List[I32],
+		discardedDists: List[F32],
+		dataSlice: Slice[F32],
+	) {
 		outIds.Clear()
 		if saveDists {
 			outDists.Clear()
@@ -148,7 +189,9 @@ def HnswIndex {
 			discardedDists.Clear()
 		}
 		let n = candIds.Len()
-		if n == 0 || maxConn <= 0 { return }
+		if n == 0 || maxConn <= 0 {
+			return
+		}
 		let dim = self.dim
 		let isCosine = self.metric == .Cosine
 		let isL2 = self.metric == .L2
@@ -222,9 +265,33 @@ def HnswIndex {
 
 	/// Algorithm 4 neighbor selection on pre-sorted ascending `(candDists, candIds)`.
 	/// Writes chosen IDs into `outIds` (and distances into `outDists` when `saveDists` is true).
-	fun SelectHeuristicSorted(self, candDists: List[F32], candIds: List[I32], maxConn: I64, outIds: List[I32], outDists: List[F32], saveDists: Bool, discarded: List[I32], discardedDists: List[F32], useSimd4: Bool, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) {
+	fun SelectHeuristicSorted(
+		self,
+		candDists: List[F32],
+		candIds: List[I32],
+		maxConn: I64,
+		outIds: List[I32],
+		outDists: List[F32],
+		saveDists: Bool,
+		discarded: List[I32],
+		discardedDists: List[F32],
+		useSimd4: Bool,
+		dataSlice: Slice[F32],
+		f16Slice: Slice[F16],
+		codeSlice: Slice[U8],
+	) {
 		if useSimd4 && !self.useSq8 && !self.useF16 && !self.hasAnyZero && maxConn <= 256 && self.dim > 0 {
-			self.SelectHeuristicSortedF32Simd4(candDists, candIds, maxConn, outIds, outDists, saveDists, discarded, discardedDists, dataSlice)
+			self.SelectHeuristicSortedF32Simd4(
+				candDists,
+				candIds,
+				maxConn,
+				outIds,
+				outDists,
+				saveDists,
+				discarded,
+				discardedDists,
+				dataSlice,
+			)
 			return
 		}
 		outIds.Clear()

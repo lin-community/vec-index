@@ -7,9 +7,9 @@ import std.testing
 fun BenchRng(var s: U64) -> U64 {
 	s += 0x9e3779b97f4a7c15u64
 	var z = s
-	z = (z ^ z >> 30u64) * 0xbf58476d1ce4e5b9u64
-	z = (z ^ z >> 27u64) * 0x94d049bb133111ebu64
-	z ^ z >> 31u64
+	z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+	z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+	z ^ (z >> 31u64)
 }
 
 fun BenchVec(var s: U64, dim: I64) -> List[F32] {
@@ -33,10 +33,10 @@ fun BenchDot1536(b: ^testing.Bench) {
 	let sa = a.AsSlice()
 	let sc = c.AsSlice()
 	b.SetBytes(dim * 4 * 2)
-	b.Iter(() => {
+	b.Iter { =>
 		let d = DotF32(sa, sc)
 		b.Keep(d)
-	})
+	}
 }
 
 @Bench
@@ -64,7 +64,7 @@ fun BenchFlatSearch10k_128D(b: ^testing.Bench) {
 		i += 1
 	}
 	let qi = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let idxQ = *qi & 7
 		*qi = *qi + 1
 		let q = queries[idxQ].AsSlice()
@@ -73,7 +73,7 @@ fun BenchFlatSearch10k_128D(b: ^testing.Bench) {
 			.Err(_) => panic "FlatIndex.Search failed"
 		}
 		b.Keep(hits.Len())
-	})
+	}
 }
 
 @Bench
@@ -127,7 +127,7 @@ fun BenchHnswSearch10k_128D(b: ^testing.Bench) {
 		i += 1
 	}
 	let qi = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let idxQ = *qi & 7
 		*qi = *qi + 1
 		let q = queries[idxQ].AsSlice()
@@ -136,7 +136,7 @@ fun BenchHnswSearch10k_128D(b: ^testing.Bench) {
 			.Err(_) => panic "HnswIndex.Search failed"
 		}
 		b.Keep(hits.Len())
-	})
+	}
 }
 
 @Bench
@@ -150,7 +150,7 @@ fun BenchHnswInsert1k_128D(b: ^testing.Bench) {
 		i += 1
 	}
 	let empty: Map[String, String] = Map.New()
-	b.Iter(() => {
+	b.Iter { =>
 		var idx = match HnswIndex.New(HnswOptions{
 			dim: dim
 			metric: .Cosine
@@ -171,5 +171,5 @@ fun BenchHnswInsert1k_128D(b: ^testing.Bench) {
 			j += 1
 		}
 		b.Keep(idx.Len())
-	})
+	}
 }

@@ -12,12 +12,10 @@ import core.simd
 @Inline
 pub fun F16EncodeValue(x: F32) -> F16 {
 	let h = x as F16
-	if math.IsFinite(h as F64) { return h }
-	if x < 0.0 as F32 {
-		F16.MIN
-	} else {
-		F16.MAX
+	if math.IsFinite(h as F64) {
+		return h
 	}
+	if x < 0.0 as F32 { F16.MIN } else { F16.MAX }
 }
 
 /// Quantizes `src[0..dim]` to native IEEE-754 `F16` (clamping finite overflow) and appends to `dst`.
@@ -70,7 +68,12 @@ pub fun DotF16F32At(query: Slice[F32], data: Slice[F16], dOff: I64, dim: I64) ->
 		let limit = dim - (dim & 3)
 		for i < limit {
 			let vq = simd.F32x4.New(query[i], query[i + 1], query[i + 2], query[i + 3])
-			let vd = simd.F32x4.New(data[dOff + i] as F32, data[dOff + i + 1] as F32, data[dOff + i + 2] as F32, data[dOff + i + 3] as F32)
+			let vd = simd.F32x4.New(
+				data[dOff + i] as F32,
+				data[dOff + i + 1] as F32,
+				data[dOff + i + 2] as F32,
+				data[dOff + i + 3] as F32,
+			)
 			acc = vq.Fma(vd, acc)
 			i += 4
 		}
@@ -123,7 +126,12 @@ pub fun L2SqF16F32At(query: Slice[F32], data: Slice[F16], dOff: I64, dim: I64) -
 		let limit = dim - (dim & 3)
 		for i < limit {
 			let vq = simd.F32x4.New(query[i], query[i + 1], query[i + 2], query[i + 3])
-			let vd = simd.F32x4.New(data[dOff + i] as F32, data[dOff + i + 1] as F32, data[dOff + i + 2] as F32, data[dOff + i + 3] as F32)
+			let vd = simd.F32x4.New(
+				data[dOff + i] as F32,
+				data[dOff + i + 1] as F32,
+				data[dOff + i + 2] as F32,
+				data[dOff + i + 3] as F32,
+			)
 			let diff = vq.Sub(vd)
 			acc = diff.Fma(diff, acc)
 			i += 4
@@ -148,8 +156,18 @@ pub fun DotF16PairAt(data: Slice[F16], aOff: I64, bOff: I64, dim: I64) -> F32 {
 		var i: I64 = 0
 		let limit = dim - (dim & 3)
 		for i < limit {
-			let va = simd.F32x4.New(data[aOff + i] as F32, data[aOff + i + 1] as F32, data[aOff + i + 2] as F32, data[aOff + i + 3] as F32)
-			let vb = simd.F32x4.New(data[bOff + i] as F32, data[bOff + i + 1] as F32, data[bOff + i + 2] as F32, data[bOff + i + 3] as F32)
+			let va = simd.F32x4.New(
+				data[aOff + i] as F32,
+				data[aOff + i + 1] as F32,
+				data[aOff + i + 2] as F32,
+				data[aOff + i + 3] as F32,
+			)
+			let vb = simd.F32x4.New(
+				data[bOff + i] as F32,
+				data[bOff + i + 1] as F32,
+				data[bOff + i + 2] as F32,
+				data[bOff + i + 3] as F32,
+			)
 			acc = va.Fma(vb, acc)
 			i += 4
 		}
@@ -190,8 +208,18 @@ pub fun L2SqF16PairAt(data: Slice[F16], aOff: I64, bOff: I64, dim: I64) -> F32 {
 		var i: I64 = 0
 		let limit = dim - (dim & 3)
 		for i < limit {
-			let va = simd.F32x4.New(data[aOff + i] as F32, data[aOff + i + 1] as F32, data[aOff + i + 2] as F32, data[aOff + i + 3] as F32)
-			let vb = simd.F32x4.New(data[bOff + i] as F32, data[bOff + i + 1] as F32, data[bOff + i + 2] as F32, data[bOff + i + 3] as F32)
+			let va = simd.F32x4.New(
+				data[aOff + i] as F32,
+				data[aOff + i + 1] as F32,
+				data[aOff + i + 2] as F32,
+				data[aOff + i + 3] as F32,
+			)
+			let vb = simd.F32x4.New(
+				data[bOff + i] as F32,
+				data[bOff + i + 1] as F32,
+				data[bOff + i + 2] as F32,
+				data[bOff + i + 3] as F32,
+			)
 			let diff = va.Sub(vb)
 			acc = diff.Fma(diff, acc)
 			i += 4

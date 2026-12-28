@@ -133,7 +133,9 @@ def FlatIndex {
 		match self.idToSlot.Get(id) {
 			.Some(slot) => {
 				let idx = slot as I64
-				if self.deleted[idx] { return false }
+				if self.deleted[idx] {
+					return false
+				}
 				self.deleted[idx] = true
 				self.liveCount -= 1
 				true
@@ -143,11 +145,22 @@ def FlatIndex {
 	}
 
 	/// Computes exact distance from normalized/raw `qSlice` to `slot`.
-	fun DistSlot(self, qSlice: Slice[F32], qZero: Bool, qSum: F32, slot: I64, dataSlice: Slice[F32], f16Slice: Slice[F16], codeSlice: Slice[U8]) -> F32 {
+	fun DistSlot(
+		self,
+		qSlice: Slice[F32],
+		qZero: Bool,
+		qSum: F32,
+		slot: I64,
+		dataSlice: Slice[F32],
+		f16Slice: Slice[F16],
+		codeSlice: Slice[U8],
+	) -> F32 {
 		let base = slot * self.dim
 		match self.metric {
 			.Cosine => {
-				if qZero || self.isZero[slot] { return 1.0 as F32 }
+				if qZero || self.isZero[slot] {
+					return 1.0 as F32
+				}
 				let dot = if self.useSq8 {
 					DotSq8F32At(qSlice, codeSlice, base, self.dim, self.sq8Min[slot], self.sq8Scale[slot], qSum)
 				} else if self.useF16 {
@@ -188,8 +201,14 @@ def FlatIndex {
 		if vcode == 2 {
 			return .Err(VecError.New(.InvalidVector, "query contains NaN or Inf"))
 		}
-		if k <= 0 || self.liveCount == 0 { return .Ok([]) }
-		let cap = if k < self.liveCount { k } else { self.liveCount }
+		if k <= 0 || self.liveCount == 0 {
+			return .Ok([])
+		}
+		let cap = if k < self.liveCount {
+			k
+		} else {
+			self.liveCount
+		}
 		var qSlice = query
 		var qZero = false
 		let normBuf = List[F32].WithCapacity(self.dim)
@@ -197,7 +216,11 @@ def FlatIndex {
 			qZero = NormalizeAppend(query, normBuf, self.dim)
 			qSlice = normBuf.AsSlice()
 		}
-		let qSum = if self.useSq8 { SumF32(qSlice) } else { 0.0 as F32 }
+		let qSum = if self.useSq8 {
+			SumF32(qSlice)
+		} else {
+			0.0 as F32
+		}
 		let dataSlice = self.data.AsSlice()
 		let f16Slice = self.f16Data.AsSlice()
 		let codeSlice = self.codes.AsSlice()
