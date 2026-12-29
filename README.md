@@ -1,12 +1,14 @@
 # vec-index
 
-Pure Lin embedded vector search index supporting exact `FlatIndex`, flat-arena `HnswIndex`, SIMD-accelerated distance kernels (`core.simd.{F32x4, F32x8}` gated by `core.cpu.Has(...)`), native IEEE-754 `F16` quantization (2× payload reduction) and SQ8 scalar quantization (4× payload reduction), metadata filtering, tombstones, and CRC32-verified single-file snapshots.
+English | [简体中文](README.zh-CN.md)
+
+Pure Lin embedded vector search index supporting exact `FlatIndex`, flat-arena `HnswIndex`, SIMD-accelerated distance kernels (`core.simd.{F32x4, F32x8}` gated by `core.cpu.Has(...)`, including `F32x4` `SearchLayer`/Flat fast paths, SQ8 SIMD kernels, and overflow-safe bounds checks), native IEEE-754 `F16` quantization (2× payload reduction) and SQ8 scalar quantization (4× payload reduction), metadata filtering, tombstones, and CRC32-verified single-file snapshots.
 
 Zero external dependencies. Pure Lin core runs on native, `wasm32`, and `js` targets (filesystem snapshot code in `src/snapshot.lin` and `src/snapshot_codec.lin` is isolated behind `@file:When(BuildTarget.HAS_FS)`).
 
 ## Requirements
 
-- Lin `>= 0.21.0` (`https://github.com/linlang-dev/lin`)
+- Lin `>= 0.22.0` (`https://github.com/linlang-dev/lin`)
 
 ## Installation
 
@@ -14,7 +16,7 @@ Because the package name contains a hyphen, use the underscore inline-table alia
 
 ```toml
 [dependencies]
-vec_index = { pkg = "lin-community/vec-index", version = ">=0.2.0" }
+vec_index = { pkg = "lin-community/vec-index", version = "0.2.4" }
 ```
 
 ## Quick Start
@@ -53,7 +55,7 @@ let restored = try vec_index.HnswIndex.Load("index.lvec")
 All `Search` and `SearchFiltered` results are ordered ascending (smaller `SearchHit.score` is closer):
 
 - `.Cosine`: cosine distance `1.0 - dot(a, b) / (||a|| * ||b||)` in `[0.0, 2.0]` (zero vectors safely return `1.0`, never `NaN`).
-- `.L2`: squared Euclidean distance `sum((a[i] - b[i])^2) >= 0.0` (avoids `Sqrt` in hot loops because `core.math` in `0.20.2` is `F64`-only).
+- `.L2`: squared Euclidean distance `sum((a[i] - b[i])^2) >= 0.0` (avoids `Sqrt` in hot loops since `core.math` exposes `F64`-only math intrinsics).
 - `.Dot`: negative inner product `-dot(a, b)`.
 
 ## Public API Summary
@@ -81,15 +83,15 @@ lin test --no-cache --race -v .
 lin bench . --samples 5 --time 200ms
 ```
 
-Verified on `Lin 0.21.0` (`aarch64-macos`):
+Historical verification run on `aarch64-macos` (Lin 0.21.0); current package requires Lin `>= 0.22.0`:
 - `lin fmt --check .`: PASS
 - `lin check --deny-warnings .`: PASS
 - `lin test --no-cache -v .`: 13/13 PASS (3.24s; includes 260+ SIMD vs naive scalar differential checks across `F32x4`, `F32x8`, and scalar paths, native `F16` quantization differential & recall tests, and `TestHnswRecall10k128D` on `512 × 64D` clustered data)
-- `lin test --no-cache --race -v .`: 13/13 PASS (16.92s, zero data races; `TestConcurrentSearchRace` uses a C19 non-serializing `Channel[I64].New(4)` token gate for `#ISSUE-061`/`#ISSUE-069`)
+- `lin test --no-cache --race -v .`: 13/13 PASS (16.92s, zero data races; `TestConcurrentSearchRace` coordinates concurrent searchers with a non-serializing `Channel[I64].New(4)` token gate)
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on `Lin 0.21.0` (`aarch64-macos`, `core.simd.F32x4` NEON path, zero new `unsafe`):
+Historical baseline measured with `lin bench . --samples 5 --time 200ms` on `aarch64-macos` (Lin 0.21.0, `core.simd.F32x4` NEON path, zero new `unsafe`):
 
 | Benchmark | Median | Throughput | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: |
@@ -103,8 +105,8 @@ Note: Distance kernels use safe `core.simd.F32x4`/`F32x8` construction (`F32x4.N
 ## Known Limitations
 
 - Single-process in-memory index; large numbers of tombstones from `Delete` require rebuilding a fresh index to reclaim dead slots.
-- `snapshot.lin` relies on pure Lin `std.fs.File.Sync()`; on Linux `Lin 0.20.2` (`#ISSUE-065`), `File.Sync()` invokes `fflush` rather than `fsync` (no FFI/unsafe).
-- `core.math` in `Lin 0.20.2` exposes `F64`-only math intrinsics, so L2 ranking uses squared distance and Cosine normalization promotes `normSq` to `F64` before `math.Sqrt`.
+- `snapshot.lin` relies on pure Lin `std.fs.File.Sync()`; on Linux, `File.Sync()` invokes `fflush` rather than `fsync` (no FFI/unsafe).
+- `core.math` exposes `F64`-only math intrinsics, so L2 ranking uses squared distance and Cosine normalization promotes `normSq` to `F64` before `math.Sqrt`.
 - `HnswIndex.SearchFiltered` falls back to exact filtered scan when selective filters yield fewer than `k` hits from the expanded graph beam.
 
 ## License

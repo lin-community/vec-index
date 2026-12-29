@@ -1,12 +1,14 @@
 # vec-index
 
-纯 Lin 嵌入式向量检索引擎，支持精确 `FlatIndex`、扁平 Arena `HnswIndex`、基于 `core.simd.{F32x4, F32x8}` 与 `core.cpu.Has(...)` 的 SIMD 距离核、原生 IEEE-754 `F16` 量化（向量字节数降为 1/2）与 SQ8 标量量化（向量字节数降为 1/4）、元数据过滤、逻辑删除（Tombstone）与带 CRC32 校验的单文件快照持久化。
+[English](README.md) | 简体中文
+
+纯 Lin 嵌入式向量检索引擎，支持精确 `FlatIndex`、扁平 Arena `HnswIndex`、基于 `core.simd.{F32x4, F32x8}` 与 `core.cpu.Has(...)` 的 SIMD 距离核（含 `F32x4` `SearchLayer`/Flat 快路径、SQ8 SIMD 核与防溢出边界校验）、原生 IEEE-754 `F16` 量化（向量字节数降为 1/2）与 SQ8 标量量化（向量字节数降为 1/4）、元数据过滤、逻辑删除（Tombstone）与带 CRC32 校验的单文件快照持久化。
 
 零外部依赖。纯 Lin 内存核心可直接编译至 native、`wasm32` 与 `js`（文件系统快照逻辑隔离在 `@file:When(BuildTarget.HAS_FS)` 的 `src/snapshot.lin` 与 `src/snapshot_codec.lin` 中）。
 
 ## 环境要求
 
-- Lin `>= 0.21.0`（`https://github.com/linlang-dev/lin`）
+- Lin `>= 0.22.0`（`https://github.com/linlang-dev/lin`）
 
 ## 安装
 
@@ -14,7 +16,7 @@
 
 ```toml
 [dependencies]
-vec_index = { pkg = "lin-community/vec-index", version = ">=0.2.0" }
+vec_index = { pkg = "lin-community/vec-index", version = "0.2.4" }
 ```
 
 ## 快速开始
@@ -53,7 +55,7 @@ let restored = try vec_index.HnswIndex.Load("index.lvec")
 所有 `Search` / `SearchFiltered` 返回结果均按距离升序排列（`SearchHit.score` 越小越相似）：
 
 - `.Cosine`：余弦距离 `1.0 - dot(a, b) / (||a|| * ||b||)`，范围 `[0.0, 2.0]`（零向量安全返回 `1.0`，绝不产生 `NaN`）。
-- `.L2`：平方欧氏距离 `sum((a[i] - b[i])^2) >= 0.0`（因 `0.20.2` 的 `core.math` 仅提供 `F64` 重载，热路径直接比较平方距离避免 `Sqrt`）。
+- `.L2`：平方欧氏距离 `sum((a[i] - b[i])^2) >= 0.0`（因 `core.math` 仅提供 `F64` 重载，热路径直接比较平方距离避免 `Sqrt`）。
 - `.Dot`：负内积 `-dot(a, b)`。
 
 ## 公开 API 概览
@@ -81,15 +83,15 @@ lin test --no-cache --race -v .
 lin bench . --samples 5 --time 200ms
 ```
 
-已在 `Lin 0.21.0`（`aarch64-macos`）验证：
+以下为历史验证记录（`aarch64-macos`，Lin 0.21.0）；当前版本要求 Lin `>= 0.22.0`：
 - `lin fmt --check .`：PASS
 - `lin check --deny-warnings .`：PASS
 - `lin test --no-cache -v .`：13/13 PASS（3.24s；含 260+ 组 `F32x4` / `F32x8` 与标量差分测试、原生 `F16` 量化差分与 Recall 测试，以及 `512 × 64D` 聚类数据集 `TestHnswRecall10k128D`）
-- `lin test --no-cache --race -v .`：13/13 PASS（16.92s，零数据竞争；`TestConcurrentSearchRace` 采用 C19 非串行 `Channel[I64].New(4)` 令牌闸门规避 `#ISSUE-061`/`#ISSUE-069`）
+- `lin test --no-cache --race -v .`：13/13 PASS（16.92s，零数据竞争；`TestConcurrentSearchRace` 使用非串行 `Channel[I64].New(4)` 令牌闸门协调并发检索）
 
 ## Performance Baselines
 
-基于 `Lin 0.21.0`（`aarch64-macos`，`core.simd.F32x4` NEON 路径，零新增 `unsafe`）实测 `lin bench . --samples 5 --time 200ms`：
+历史基线数据，于 `aarch64-macos`（Lin 0.21.0，`core.simd.F32x4` NEON 路径，零新增 `unsafe`）实测 `lin bench . --samples 5 --time 200ms`：
 
 | Benchmark | Median | Throughput | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: |
@@ -103,8 +105,8 @@ lin bench . --samples 5 --time 200ms
 ## Known Limitations
 
 - 单进程内存索引；大量 `Delete` 产生的 Tombstone 槽位需通过重建索引回收。
-- `snapshot.lin` 遵循纯 Lin `std.fs.File.Sync()` 路径；Linux `Lin 0.20.2`（`#ISSUE-065`）下 `File.Sync()` 仅调用 `fflush` 而非 `fsync`（不引入 FFI / `unsafe`）。
-- `Lin 0.20.2` 的 `core.math` 仅提供 `F64` 函数，因此 L2 排序使用平方距离，Cosine 归一化将 `normSq` 提升至 `F64` 后再调用 `math.Sqrt`。
+- `snapshot.lin` 遵循纯 Lin `std.fs.File.Sync()` 路径；Linux 下 `File.Sync()` 调用 `fflush` 而非 `fsync`（不引入 FFI / `unsafe`）。
+- `core.math` 仅提供 `F64` 函数，因此 L2 排序使用平方距离，Cosine 归一化将 `normSq` 提升至 `F64` 后再调用 `math.Sqrt`。
 - `HnswIndex.SearchFiltered` 在高选择率过滤条件导致扩展束搜索不足 `k` 条时自动回退至精确过滤扫描。
 
 ## 许可证
