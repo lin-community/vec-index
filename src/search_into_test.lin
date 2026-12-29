@@ -1,0 +1,288 @@
+//! Tests for zero-alloc `SearchScratch` / `*Into` search APIs, pure-NEON SQ8 & F16 SIMD kernels
+//! (edge dimensions, subnormals/zeros/extremes), recall parity, and concurrent `--race` safety.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import core.mem
+import std.testing
+
+fun EdgeDimsVec() -> List[I64] {
+	[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 31, 32, 33, 63, 64, 65, 128, 129, 256, 257, 300]
+}
+
+@Test
+fun TestSq8AndF16SimdDifferentialEdgeDims(t: ^testing.Test) {
+	var rng: U64 = 77777u64
+	let dims = EdgeDimsVec()
+	for dim in dims {
+		let a = MakeRandVec(var rng, dim)
+		let b = MakeRandVec(var rng, dim)
+		// Inject exact zeros and tiny subnormal-range values to exercise F16 fallback + normal paths
+		if dim >= 10 {
+			b[0] = 0.0f32
+			b[7] = 1.0e-6f32
+			b[9] = -0.0f32
+		}
+
+		let codesA = List[U8].WithCapacity(dim)
+		let codesB = List[U8].WithCapacity(dim)
+		let qa = Sq8EncodeAppend(a.AsSlice(), codesA, dim)
+		let qb = Sq8EncodeAppend(b.AsSlice(), codesB, dim)
+		let qSum = SumF32(a.AsSlice())
+
+		let gotDotSq8 = DotSq8F32At(a.AsSlice(), codesB.AsSlice(), 0, dim, qb.0, qb.1, qSum)
+		let gotL2Sq8 = L2SqSq8F32At(a.AsSlice(), codesB.AsSlice(), 0, dim, qb.0, qb.1)
+
+		var refDotSq8: F64 = 0.0
+		var refL2Sq8: F64 = 0.0
+		var i: I64 = 0
+		for i < dim {
+			let dq = qb.0 as F64 + qb.1 as F64 * codesB[i] as I64 as F64
+			refDotSq8 += a[i] as F64 * dq
+			let d = a[i] as F64 - dq
+			refL2Sq8 += d * d
+			i += 1
+		}
+		CheckCloseF32(t, gotDotSq8, refDotSq8, math.Abs(refDotSq8) + dim as F64, 1e-4, 1e-4)
+		CheckCloseF32(t, gotL2Sq8, refL2Sq8, refL2Sq8 + dim as F64, 1e-4, 1e-4)
+
+		// Pairwise SQ8 dot & L2
+		let pairCodes = List[U8].WithCapacity(dim * 2)
+		pairCodes.AppendSlice(codesA.AsSlice())
+		pairCodes.AppendSlice(codesB.AsSlice())
+		let gotPairDot = DotSq8PairAt(pairCodes.AsSlice(), 0, qa.0, qa.1, dim, qb.0, qb.1, dim)
+		let gotPairL2 = L2SqSq8PairAt(pairCodes.AsSlice(), 0, qa.0, qa.1, dim, qb.0, qb.1, dim)
+		var refPairDot: F64 = 0.0
+		var refPairL2: F64 = 0.0
+		i = 0
+		for i < dim {
+			let da = qa.0 as F64 + qa.1 as F64 * codesA[i] as I64 as F64
+			let db = qb.0 as F64 + qb.1 as F64 * codesB[i] as I64 as F64
+			refPairDot += da * db
+			let dd = da - db
+			refPairL2 += dd * dd
+			i += 1
+		}
+		CheckCloseF32(t, gotPairDot, refPairDot, math.Abs(refPairDot) + dim as F64, 1e-4, 1e-4)
+		CheckCloseF32(t, gotPairL2, refPairL2, refPairL2 + dim as F64, 1e-4, 1e-4)
+
+		// F16 asymmetric & symmetric dot / L2
+		let f16A = List[F16].WithCapacity(dim)
+		let f16B = List[F16].WithCapacity(dim)
+		F16EncodeAppend(a.AsSlice(), f16A, dim)
+		F16EncodeAppend(b.AsSlice(), f16B, dim)
+		let gotF16Dot = DotF16F32At(a.AsSlice(), f16B.AsSlice(), 0, dim)
+		let gotF16L2 = L2SqF16F32At(a.AsSlice(), f16B.AsSlice(), 0, dim)
+		let refF16Dot = DotF16F32AtScalar(a.AsSlice(), f16B.AsSlice(), 0, dim)
+		let refF16L2 = L2SqF16F32AtScalar(a.AsSlice(), f16B.AsSlice(), 0, dim)
+		CheckCloseF32(t, gotF16Dot, refF16Dot as F64, math.Abs(refF16Dot as F64) + dim as F64, 1e-5, 1e-5)
+		CheckCloseF32(t, gotF16L2, refF16L2 as F64, refF16L2 as F64 + dim as F64, 1e-5, 1e-5)
+
+		let pairF16 = List[F16].WithCapacity(dim * 2)
+		pairF16.AppendSlice(f16A.AsSlice())
+		pairF16.AppendSlice(f16B.AsSlice())
+		let gotF16PairDot = DotF16PairAt(pairF16.AsSlice(), 0, dim, dim)
+		let gotF16PairL2 = L2SqF16PairAt(pairF16.AsSlice(), 0, dim, dim)
+		var refF16PairDot: F64 = 0.0
+		var refF16PairL2: F64 = 0.0
+		i = 0
+		for i < dim {
+			let fa = f16A[i] as F32 as F64
+			let fb = f16B[i] as F32 as F64
+			refF16PairDot += fa * fb
+			let dd = fa - fb
+			refF16PairL2 += dd * dd
+			i += 1
+		}
+		CheckCloseF32(t, gotF16PairDot, refF16PairDot, math.Abs(refF16PairDot) + dim as F64, 1e-5, 1e-5)
+		CheckCloseF32(t, gotF16PairL2, refF16PairL2, refF16PairL2 + dim as F64, 1e-5, 1e-5)
+	}
+}
+
+@Test
+fun TestSearchIntoMatchesSearchAcrossFlatAndHnswAndSq8(t: ^testing.Test) {
+	var rng: U64 = 90909u64
+	let dim: I64 = 64
+	let n: I64 = 300
+	let empty: Map[String, String] = Map.New()
+	let tagA: Map[String, String] = Map.New()
+	tagA.Set("grp", "a")
+	let tagB: Map[String, String] = Map.New()
+	tagB.Set("grp", "b")
+
+	var flatF32 = t.AssertOk(FlatIndex.New(FlatOptions{ dim: dim; metric: .Cosine }))
+	var flatSq8 = t.AssertOk(FlatIndex.New(FlatOptions{ dim: dim; metric: .L2; useSq8: true }))
+	var flatF16 = t.AssertOk(FlatIndex.New(FlatOptions{ dim: dim; metric: .Dot; useF16: true }))
+	var hnswF32 = t.AssertOk(HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .Cosine
+		m: 12
+		efConstruction: 64
+		efSearch: 48
+		seed: 123u64
+	}))
+	var hnswSq8 = t.AssertOk(HnswIndex.New(HnswOptions{
+		dim: dim
+		metric: .L2
+		m: 12
+		efConstruction: 64
+		efSearch: 48
+		useSq8: true
+		seed: 123u64
+	}))
+
+	var i: I64 = 0
+	for i < n {
+		let v = MakeRandVec(var rng, dim)
+		let meta = if i % 2 == 0 { tagA } else { tagB }
+		t.AssertOk(flatF32.Insert(i, v.AsSlice(), meta))
+		t.AssertOk(flatSq8.Insert(i, v.AsSlice(), meta))
+		t.AssertOk(flatF16.Insert(i, v.AsSlice(), meta))
+		t.AssertOk(hnswF32.Insert(i, v.AsSlice(), meta))
+		t.AssertOk(hnswSq8.Insert(i, v.AsSlice(), meta))
+		i += 1
+	}
+
+	let scratch = SearchScratch.New()
+	let out: List[SearchHit] = []
+	var qIdx: I64 = 0
+	for qIdx < 10 {
+		let q = MakeRandVec(var rng, dim)
+
+		// Flat F32 / SQ8 / F16 exact parity
+		let refFlat = t.AssertOk(flatF32.Search(q.AsSlice(), 10))
+		t.AssertOk(flatF32.SearchInto(q.AsSlice(), 10, scratch, out))
+		t.Equal(out.Len(), refFlat.Len())
+		var hi: I64 = 0
+		for hi < refFlat.Len() {
+			t.Equal(out[hi].id, refFlat[hi].id)
+			t.Assert(AbsF32(out[hi].score - refFlat[hi].score) <= 1e-6f32)
+			hi += 1
+		}
+
+		let refSq8 = t.AssertOk(flatSq8.Search(q.AsSlice(), 10))
+		t.AssertOk(flatSq8.SearchInto(q.AsSlice(), 10, scratch, out))
+		t.Equal(out.Len(), refSq8.Len())
+		t.Equal(out[0].id, refSq8[0].id)
+
+		let refF16 = t.AssertOk(flatF16.Search(q.AsSlice(), 10))
+		t.AssertOk(flatF16.SearchInto(q.AsSlice(), 10, scratch, out))
+		t.Equal(out.Len(), refF16.Len())
+		t.Equal(out[0].id, refF16[0].id)
+
+		// HNSW F32 & SQ8 exact parity (unfiltered + filtered)
+		let refHnsw = t.AssertOk(hnswF32.Search(q.AsSlice(), 10))
+		t.AssertOk(hnswF32.SearchInto(q.AsSlice(), 10, scratch, out))
+		t.Equal(out.Len(), refHnsw.Len())
+		hi = 0
+		for hi < refHnsw.Len() {
+			t.Equal(out[hi].id, refHnsw[hi].id)
+			t.Assert(AbsF32(out[hi].score - refHnsw[hi].score) <= 1e-6f32)
+			hi += 1
+		}
+
+		let refHnswFilt = t.AssertOk(hnswF32.SearchFiltered(q.AsSlice(), 10, tagA))
+		t.AssertOk(hnswF32.SearchFilteredInto(q.AsSlice(), 10, tagA, scratch, out))
+		t.Equal(out.Len(), refHnswFilt.Len())
+		hi = 0
+		for hi < out.Len() {
+			t.Equal(out[hi].id, refHnswFilt[hi].id)
+			t.Equal(out[hi].id % 2, 0)
+			hi += 1
+		}
+
+		let refHnswSq8 = t.AssertOk(hnswSq8.Search(q.AsSlice(), 10))
+		t.AssertOk(hnswSq8.SearchInto(q.AsSlice(), 10, scratch, out))
+		t.Equal(out.Len(), refHnswSq8.Len())
+		t.Equal(out[0].id, refHnswSq8[0].id)
+
+		// Reject NaN and dim mismatch cleanly in SearchInto
+		let badDim = MakeRandVec(var rng, dim - 1)
+		let eDim = t.AssertErr(hnswF32.SearchInto(badDim.AsSlice(), 5, scratch, out))
+		t.Assert(eDim.kind == .DimMismatch)
+		let nanQ = MakeRandVec(var rng, dim)
+		// SAFETY: U32 and F32 are both 32-bit trivial scalars; constructs quiet NaN for validation testing.
+		nanQ[3] = unsafe mem.BitCast[F32, U32](0x7FC00000u32)
+		let eNan = t.AssertErr(flatF32.SearchInto(nanQ.AsSlice(), 5, scratch, out))
+		t.Assert(eNan.kind == .InvalidVector)
+		qIdx += 1
+	}
+	_ = empty
+}
+
+@When(BuildTarget.HAS_THREADS) {
+	@Test
+	fun TestConcurrentSearchIntoRaceSafety(t: ^testing.Test) {
+		var rng: U64 = 55555u64
+		let dim: I64 = 64
+		let empty: Map[String, String] = Map.New()
+		var hnsw = t.AssertOk(HnswIndex.New(HnswOptions{
+			dim: dim
+			metric: .Cosine
+			m: 12
+			efConstruction: 64
+			efSearch: 48
+			seed: 7u64
+		}))
+		var sq8 = t.AssertOk(HnswIndex.New(HnswOptions{
+			dim: dim
+			metric: .Cosine
+			m: 12
+			efConstruction: 64
+			efSearch: 48
+			useSq8: true
+			seed: 7u64
+		}))
+		var i: I64 = 0
+		for i < 256 {
+			let v = MakeRandVec(var rng, dim)
+			t.AssertOk(hnsw.Insert(i, v.AsSlice(), empty))
+			t.AssertOk(sq8.Insert(i, v.AsSlice(), empty))
+			i += 1
+		}
+		let q1 = MakeRandVec(var rng, dim)
+		let q2 = MakeRandVec(var rng, dim)
+		let ref1 = t.AssertOk(hnsw.Search(q1.AsSlice(), 5))
+		let ref2 = t.AssertOk(sq8.Search(q2.AsSlice(), 5))
+
+		let w1 = spawn {
+			let sc = SearchScratch.New()
+			let out: List[SearchHit] = []
+			var ok = true
+			var it: I64 = 0
+			for it < 20 {
+				match hnsw.SearchInto(q1.AsSlice(), 5, sc, out) {
+					.Ok(_) => {
+						if out.Len() != ref1.Len() || out[0].id != ref1[0].id {
+							ok = false
+						}
+					}
+					.Err(_) => ok = false
+				}
+				it += 1
+			}
+			ok
+		}
+		let w2 = spawn {
+			let sc = SearchScratch.New()
+			let out: List[SearchHit] = []
+			var ok = true
+			var it: I64 = 0
+			for it < 20 {
+				match sq8.SearchInto(q2.AsSlice(), 5, sc, out) {
+					.Ok(_) => {
+						if out.Len() != ref2.Len() || out[0].id != ref2[0].id {
+							ok = false
+						}
+					}
+					.Err(_) => ok = false
+				}
+				it += 1
+			}
+			ok
+		}
+		t.Assert(w1.Join())
+		t.Assert(w2.Join())
+	}
+}

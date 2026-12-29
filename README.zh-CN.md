@@ -2,13 +2,13 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin 嵌入式向量检索引擎，支持精确 `FlatIndex`、扁平 Arena `HnswIndex`、基于 `core.simd.{F32x4, F32x8}` 与 `core.cpu.Has(...)` 的 SIMD 距离核（含 `F32x4` `SearchLayer`/Flat 快路径、SQ8 SIMD 核与防溢出边界校验）、原生 IEEE-754 `F16` 量化（向量字节数降为 1/2）与 SQ8 标量量化（向量字节数降为 1/4）、元数据过滤、逻辑删除（Tombstone）与带 CRC32 校验的单文件快照持久化。
+纯 Lin 嵌入式向量检索引擎，支持精确 `FlatIndex`、扁平 Arena `HnswIndex`、基于 `core.simd.{F32x4, F32x8, I32x4}` 与 `core.cpu.Has(...)` 的 SIMD 距离核（含 16 字节纯 NEON SQ8 解包核、8 路 SIMD `F16 -> F32` 解码核、`F32x4` `SearchLayer`/Flat 快路径与防溢出边界校验）、零分配 `SearchScratch` / `*Into` 检索接口、原生 IEEE-754 `F16` 量化（向量字节数降为 1/2）与 SQ8 标量量化（向量字节数降为 1/4）、元数据过滤、逻辑删除（Tombstone）与带 CRC32 校验的单文件快照持久化。
 
 零外部依赖。纯 Lin 内存核心可直接编译至 native、`wasm32` 与 `js`（文件系统快照逻辑隔离在 `@file:When(BuildTarget.HAS_FS)` 的 `src/snapshot.lin` 与 `src/snapshot_codec.lin` 中）。
 
 ## 环境要求
 
-- Lin `>= 0.22.0`（`https://github.com/linlang-dev/lin`）
+- Lin `>= 0.22.0-rc.1`（`https://github.com/linlang-dev/lin`）
 
 ## 安装
 
@@ -16,7 +16,7 @@
 
 ```toml
 [dependencies]
-vec_index = { pkg = "lin-community/vec-index", version = "0.2.4" }
+vec_index = { pkg = "lin-community/vec-index", version = "0.3.0" }
 ```
 
 ## 快速开始
@@ -43,6 +43,13 @@ let filter: Map[String, String] = Map.New()
 filter.Set("doc", "intro")
 let filtered = try idx.SearchFiltered(query.AsSlice(), 10, filter)
 
+// 零分配热路径检索：复用调用方持有的 SearchScratch 与输出缓冲
+// （并发检索时每个 worker 持有独立 SearchScratch 即可保持完全无竞争）：
+let scratch = vec_index.SearchScratch.New()
+let out: List[vec_index.SearchHit] = []
+try idx.SearchInto(query.AsSlice(), 10, scratch, out)
+try idx.SearchFilteredInto(query.AsSlice(), 10, filter, scratch, out)
+
 _ = idx.Delete(1)
 
 // 具备 HAS_FS 的原生目标：
@@ -61,9 +68,9 @@ let restored = try vec_index.HnswIndex.Load("index.lvec")
 ## 公开 API 概览
 
 - 错误类型：`VecErrorKind`（`DimMismatch`、`InvalidVector`、`DuplicateId`、`NotFound`、`Corrupt`、`LimitExceeded`、`Io`）、`VecError`
-- 配置与结果：`Metric`（`Cosine`、`L2`、`Dot`）、`VecLimits`（`maxDim = 4096`、`maxVectors = 1000000`）、`FlatOptions`、`HnswOptions`、`SearchHit`
-- 距离核（`@NoGC`，`core.simd.{F32x4, F32x8}` + `core.cpu.Has(...)` 运行时分派与标量回退）：`DotF32`、`DotF32At`、`L2SqF32`、`L2SqF32At`、`CosineDistF32`、`SumF32`、`NormSqF64`、`DotSq8F32At`、`L2SqSq8F32At`、`DotSq8PairAt`、`L2SqSq8PairAt`、`Sq8EncodeAppend`、`NormalizeAppend`、`Sq8Dequant`、`F16EncodeValue`、`F16EncodeAppend`、`F16Dequant`、`DotF16F32At`、`L2SqF16F32At`、`DotF16PairAt`、`L2SqF16PairAt`、`IsFiniteF32`、`ValidateVectorCode`
-- 索引（`FlatIndex` / `HnswIndex`）：`New(opts)`、`Insert(id, vec, meta)`、`Delete(id)`、`Search(query, k)`、`SearchFiltered(query, k, filter)`、`Len()`、`SlotCount()`、`Dim()`、`MetricKind()`、`IsSq8()`、`IsF16()`，以及在 `HAS_FS` 目标下的 `Save(path)`、`Load(path)`、`LoadWithLimits(path, limits)`
+- 配置与缓冲：`Metric`（`Cosine`、`L2`、`Dot`）、`VecLimits`（`maxDim = 4096`、`maxVectors = 1000000`）、`FlatOptions`、`HnswOptions`、`SearchHit`、`SearchScratch`（`SearchScratch.New()`）
+- 距离核（`@NoGC`，`core.simd.{F32x4, F32x8, I32x4}` + `core.cpu.Has(...)` 运行时分派与标量回退）：`DotF32`、`DotF32At`、`L2SqF32`、`L2SqF32At`、`CosineDistF32`、`SumF32`、`NormSqF64`、`DotSq8F32At`、`L2SqSq8F32At`、`DotSq8PairAt`、`L2SqSq8PairAt`、`Sq8EncodeAppend`、`NormalizeAppend`、`Sq8Dequant`、`F16EncodeValue`、`F16EncodeAppend`、`F16Dequant`、`DotF16F32At`、`L2SqF16F32At`、`DotF16PairAt`、`L2SqF16PairAt`、`IsFiniteF32`、`ValidateVectorCode`
+- 索引（`FlatIndex` / `HnswIndex`）：`New(opts)`、`Insert(id, vec, meta)`、`Delete(id)`、`Search(query, k)`、`SearchFiltered(query, k, filter)`、`SearchInto(query, k, scratch, out)`、`SearchFilteredInto(query, k, filter, scratch, out)`、`Len()`、`SlotCount()`、`Dim()`、`MetricKind()`、`IsSq8()`、`IsF16()`，以及在 `HAS_FS` 目标下的 `Save(path)`、`Load(path)`、`LoadWithLimits(path, limits)`
 
 ## 快照格式
 
@@ -83,24 +90,32 @@ lin test --no-cache --race -v .
 lin bench . --samples 5 --time 200ms
 ```
 
-以下为历史验证记录（`aarch64-macos`，Lin 0.21.0）；当前版本要求 Lin `>= 0.22.0`：
+已在 `aarch64-macos` 使用官方 `Lin 0.22.0-rc.1` 实测通过：
 - `lin fmt --check .`：PASS
-- `lin check --deny-warnings .`：PASS
-- `lin test --no-cache -v .`：13/13 PASS（3.24s；含 260+ 组 `F32x4` / `F32x8` 与标量差分测试、原生 `F16` 量化差分与 Recall 测试，以及 `512 × 64D` 聚类数据集 `TestHnswRecall10k128D`）
-- `lin test --no-cache --race -v .`：13/13 PASS（16.92s，零数据竞争；`TestConcurrentSearchRace` 使用非串行 `Channel[I64].New(4)` 令牌闸门协调并发检索）
+- `lin check --deny-warnings --include-tests`（`native`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi`）：4/4 PASS（`0` 警告）
+- `lin test --no-cache -v .`：17/17 PASS（1.13s；含 F32/SQ8/F16 边界维度 SIMD 差分测试、`SearchInto` 一致性与错误处理测试，以及 `TestHnswRecall10k128D`）
+- `lin test --no-cache --race -v .`：17/17 PASS（5.23s，零数据竞争；覆盖并发只读 `Search` 与每 worker 独立 `SearchScratch` 的 `SearchInto` 压力测试）
 
-## Performance Baselines
+## 性能基准（Apple M6，`Lin 0.22.0-rc.1 --opt speed`）
 
-历史基线数据，于 `aarch64-macos`（Lin 0.21.0，`core.simd.F32x4` NEON 路径，零新增 `unsafe`）实测 `lin bench . --samples 5 --time 200ms`：
+于 Apple M6（`aarch64-macos`，`Lin 0.22.0-rc.1 --opt speed`）同机前后对比实测（C 参考为严格 `clang -O3 -mcpu=native`，未开 `-ffast-math`）：
 
-| Benchmark | Median | Throughput | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: |
-| `BenchDot1536` | 5.6 us | 2.05 GB/s | 0 B | 0 |
-| `BenchFlatSearch10k_128D` | 6.3 ms | - | 2.2 KB | 21 |
-| `BenchHnswSearch10k_128D` | 561.7 us | - | 9.5 KB | 35 |
-| `BenchHnswInsert1k_128D` | 2.90 s | - | 1.5 MB | 1205 |
+| 测试项 | `v0.2.5`（优化前） | `v0.3.0`（`Search` / 核函数） | `v0.3.0`（`SearchInto`） | 加速比 | C `-O3` 参考 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `L2SqSq8Pair 1536D` | `4.816 us` | `0.259 us` | - | **18.6×** | `0.716 us` |
+| `FlatSearch SQ8 10k × 128D` (k=10) | `1678.0 us` | `191.2 us` | `193.8 us` | **8.8×** | `259.3 us` (扫描) |
+| `DotSq8F32 1536D` | `1.485 us` | `0.194 us` | - | **7.7×** | `0.681 us` |
+| `L2SqSq8F32 1536D` | `1.493 us` | `0.229 us` | - | **6.5×** | - |
+| `DotSq8Pair 1536D` | `2.028 us` | `0.350 us` | - | **5.8×** | - |
+| `DotF16F32 1536D` | `7.174 us` | `1.294 us` | - | **5.5×** | - |
+| `FlatSearch F16 10k × 128D` (k=10) | `6687.0 us` | `1225.3 us` | - | **5.5×** | - |
+| `HnswSearch SQ8 2k × 128D` (k=10) | `133.9 us` | `57.6 us` | `44.8 us` | **3.0×** | - |
+| `HnswInsert SQ8 2k × 128D` | `688.1 ms` | `316.6 ms` | - | **2.2×** | - |
+| `HnswSearch F32 2k × 128D` (k=10) | `62.23 us` | `53.91 us` | `40.80 us` | **1.53×** | - |
+| `HnswInsert F32 2k × 128D` | `212.1 ms` | `157.7 ms` | - | **1.35×** | - |
+| `FlatSearch F32 10k × 128D` (k=10) | `128.1 us` | `109.9 us` | `107.3 us` | **1.19×** | `211.1 us` (扫描) |
 
-说明：距离核采用安全 `core.simd.F32x4`/`F32x8` 构造（`F32x4.New` / `F32x8.FromHalves`）与运行时 `core.cpu.Has(...)` 分派，`src/distance.lin` 与 `src/distance_f16.lin` 保持零 `unsafe`。`HnswIndex.Insert` 通过 `HnswScratch`（epoch 访问表与堆复用）大幅降低插入分配，`Search`/`SearchFiltered` 保持严格只读以保证并发无数据竞争。
+说明：SQ8 核每轮通过 `I32x4` zip 转置与比特精确 IEEE-754 浮点解包（`0..255` + `F32x4.Fma`）并行处理 16 字节；F16 核每轮 SIMD 解码 8 个半精度浮点并精确处理零、非规格化数、Inf 与 NaN；`SearchInto`/`SearchFilteredInto` 复用调用方持有的 `SearchScratch`（O(1) epoch 访问标记重置），同时保持索引本体严格只读与并发无竞争。
 
 ## Known Limitations
 

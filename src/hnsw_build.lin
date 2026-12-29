@@ -104,6 +104,108 @@ def HnswIndex {
 		}
 	}
 
+	/// Fast-path `SearchLayerInsert` for non-zero SQ8 graphs with `I32x4`/`F32x4` SIMD.
+	fun SearchLayerInsertSq8Simd4(
+		var self,
+		qSlice: Slice[F32],
+		qSum: F32,
+		entry: I32,
+		entryDist: F32,
+		ef: I64,
+		layer: I32,
+		codeSlice: Slice[U8],
+	) {
+		let nodeCount = self.ids.Len()
+		let dim = self.dim
+		self.scratch.vis.Prepare(nodeCount)
+		_ = self.scratch.vis.Insert(entry)
+		self.scratch.cands.Clear()
+		self.scratch.res.Clear()
+		self.scratch.cands.Push(entryDist, entry)
+		self.scratch.res.Push(entryDist, entry)
+		var resLen: I64 = 1
+		var worstDist = entryDist
+		let isCosine = self.metric == .Cosine
+		let isL2 = self.metric == .L2
+		let mMax0 = self.mMax0
+		let m = self.m
+		let isLayer0 = layer == 0
+		let visMarks = self.scratch.vis.marks.AsSlice()
+		let epoch = self.scratch.vis.epoch
+		let l0DegSlice = self.l0Deg.AsSlice()
+		let l0AdjSlice = self.l0Adj.AsSlice()
+		let uBaseSlice = self.upperBase.AsSlice()
+		let uDegSlice = self.upperDeg.AsSlice()
+		let uAdjSlice = self.upperAdj.AsSlice()
+		let minSlice = self.sq8Min.AsSlice()
+		let scaleSlice = self.sq8Scale.AsSlice()
+		fixed (qSlice, codeSlice, visMarks) {
+			fixed (l0DegSlice, l0AdjSlice, uBaseSlice) {
+				fixed (uDegSlice, uAdjSlice, minSlice, scaleSlice) {
+					// SAFETY: all slices are pinned and verified in bounds for `nodeCount` slots and `dim`.
+					unsafe {
+						let pq = qSlice.AsPtr()
+						let pc = codeSlice.AsPtr()
+						let vp = visMarks.AsPtr()
+						let l0DegP = l0DegSlice.AsPtr()
+						let l0AdjP = l0AdjSlice.AsPtr()
+						let uBaseP = uBaseSlice.AsPtr()
+						let uDegP = uDegSlice.AsPtr()
+						let uAdjP = uAdjSlice.AsPtr()
+						let mp = minSlice.AsPtr()
+						let sp = scaleSlice.AsPtr()
+						for !self.scratch.cands.IsEmpty() {
+							let cur = self.scratch.cands.Pop()
+							let curDist = cur.0
+							let curId = cur.1
+							if resLen >= ef && curDist > worstDist {
+								break
+							}
+							var deg: I64 = 0
+							var adjP: *I32 = l0AdjP
+							if isLayer0 {
+								let ci = curId as I64
+								deg = *(l0DegP + ci) as I64
+								adjP = l0AdjP + ci * mMax0
+							} else {
+								let uSlot = *(uBaseP + curId as I64) as I64 + (layer - 1) as I64
+								deg = *(uDegP + uSlot) as I64
+								adjP = uAdjP + uSlot * m
+							}
+							var i: I64 = 0
+							for i < deg {
+								let nb = *(adjP + i)
+								let nbIdx = nb as I64
+								if *(vp + nbIdx) != epoch {
+									*(vp + nbIdx) = epoch
+									let pCode = pc + nbIdx * dim
+									let d = if isL2 {
+										L2SqSq8F32PtrSimd(pq, pCode, dim, *(mp + nbIdx), *(sp + nbIdx))
+									} else if isCosine {
+										1.0 as F32 - DotSq8F32PtrSimd(pq, pCode, dim, *(mp + nbIdx), *(sp + nbIdx), qSum)
+									} else {
+										0.0 as F32 - DotSq8F32PtrSimd(pq, pCode, dim, *(mp + nbIdx), *(sp + nbIdx), qSum)
+									}
+									if resLen < ef {
+										self.scratch.cands.Push(d, nb)
+										self.scratch.res.Push(d, nb)
+										resLen += 1
+										worstDist = self.scratch.res.PeekDist()
+									} else if d < worstDist {
+										self.scratch.cands.Push(d, nb)
+										self.scratch.res.ReplaceTop(d, nb)
+										worstDist = self.scratch.res.PeekDist()
+									}
+								}
+								i += 1
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	/// Runs layer beam search using `self.scratch` (zero per-call heap/visited allocations).
 	fun SearchLayerInsert(
 		var self,
@@ -122,6 +224,11 @@ def HnswIndex {
 		if useSimd4 && !self.useSq8 && !self.useF16 && !self.hasAnyZero && !qZero &&
 				qSlice.Len() >= self.dim && self.dim > 0 {
 			self.SearchLayerInsertF32Simd4(qSlice, entry, entryDist, ef, layer, dataSlice)
+			return
+		}
+		if useSimd4 && self.useSq8 && !self.hasAnyZero && !qZero && qSlice.Len() >= self.dim &&
+				self.dim > 0 && codeSlice.Len() >= self.ids.Len() * self.dim {
+			self.SearchLayerInsertSq8Simd4(qSlice, qSum, entry, entryDist, ef, layer, codeSlice)
 			return
 		}
 		self.scratch.vis.Prepare(self.ids.Len())

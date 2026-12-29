@@ -134,6 +134,105 @@ def HnswIndex {
 		res
 	}
 
+	/// Fast-path read-only `SearchLayer` for non-zero SQ8 graphs with `I32x4`/`F32x4` SIMD (race-safe).
+	fun SearchLayerSq8Simd4(
+		self,
+		qSlice: Slice[F32],
+		qSum: F32,
+		entry: I32,
+		entryDist: F32,
+		ef: I64,
+		layer: I32,
+		codeSlice: Slice[U8],
+	) -> DistMaxHeap {
+		let visCap = if ef * 8 > 512 { ef * 8 } else { 512 }
+		var vis = VisitedSet.WithCapacity(visCap)
+		_ = vis.Insert(entry)
+		var cands = DistMinHeap.WithCapacity(ef + 16)
+		var res = DistMaxHeap.WithCapacity(ef + 1)
+		cands.Push(entryDist, entry)
+		res.Push(entryDist, entry)
+		var resLen: I64 = 1
+		var worstDist = entryDist
+		let dim = self.dim
+		let isCosine = self.metric == .Cosine
+		let isL2 = self.metric == .L2
+		let mMax0 = self.mMax0
+		let m = self.m
+		let isLayer0 = layer == 0
+		let l0DegSlice = self.l0Deg.AsSlice()
+		let l0AdjSlice = self.l0Adj.AsSlice()
+		let uBaseSlice = self.upperBase.AsSlice()
+		let uDegSlice = self.upperDeg.AsSlice()
+		let uAdjSlice = self.upperAdj.AsSlice()
+		let minSlice = self.sq8Min.AsSlice()
+		let scaleSlice = self.sq8Scale.AsSlice()
+		fixed (qSlice, codeSlice, l0DegSlice) {
+			fixed (l0AdjSlice, uBaseSlice, uDegSlice) {
+				fixed (uAdjSlice, minSlice, scaleSlice) {
+					// SAFETY: all slices are read-only and pinned during search; node IDs < ids.Len().
+					unsafe {
+						let pq = qSlice.AsPtr()
+						let pc = codeSlice.AsPtr()
+						let l0DegP = l0DegSlice.AsPtr()
+						let l0AdjP = l0AdjSlice.AsPtr()
+						let uBaseP = uBaseSlice.AsPtr()
+						let uDegP = uDegSlice.AsPtr()
+						let uAdjP = uAdjSlice.AsPtr()
+						let mp = minSlice.AsPtr()
+						let sp = scaleSlice.AsPtr()
+						for !cands.IsEmpty() {
+							let cur = cands.Pop()
+							let curDist = cur.0
+							let curId = cur.1
+							if resLen >= ef && curDist > worstDist {
+								break
+							}
+							var deg: I64 = 0
+							var adjP: *I32 = l0AdjP
+							if isLayer0 {
+								let ci = curId as I64
+								deg = *(l0DegP + ci) as I64
+								adjP = l0AdjP + ci * mMax0
+							} else {
+								let uSlot = *(uBaseP + curId as I64) as I64 + (layer - 1) as I64
+								deg = *(uDegP + uSlot) as I64
+								adjP = uAdjP + uSlot * m
+							}
+							var i: I64 = 0
+							for i < deg {
+								let nb = *(adjP + i)
+								if vis.Insert(nb) {
+									let nbIdx = nb as I64
+									let pCode = pc + nbIdx * dim
+									let d = if isL2 {
+										L2SqSq8F32PtrSimd(pq, pCode, dim, *(mp + nbIdx), *(sp + nbIdx))
+									} else if isCosine {
+										1.0 as F32 - DotSq8F32PtrSimd(pq, pCode, dim, *(mp + nbIdx), *(sp + nbIdx), qSum)
+									} else {
+										0.0 as F32 - DotSq8F32PtrSimd(pq, pCode, dim, *(mp + nbIdx), *(sp + nbIdx), qSum)
+									}
+									if resLen < ef {
+										cands.Push(d, nb)
+										res.Push(d, nb)
+										resLen += 1
+										worstDist = res.PeekDist()
+									} else if d < worstDist {
+										cands.Push(d, nb)
+										res.ReplaceTop(d, nb)
+										worstDist = res.PeekDist()
+									}
+								}
+								i += 1
+							}
+						}
+					}
+				}
+			}
+		}
+		res
+	}
+
 	/// Read-only beam search on `layer` returning a `DistMaxHeap` of up to `ef` closest candidates.
 	fun SearchLayer(
 		self,
@@ -152,6 +251,10 @@ def HnswIndex {
 				!UseSimdF32x8() && self.dim > 0 && qSlice.Len() >= self.dim &&
 				dataSlice.Len() >= self.ids.Len() * self.dim {
 			return self.SearchLayerF32Simd4(qSlice, entry, entryDist, ef, layer, dataSlice)
+		}
+		if self.useSq8 && !self.hasAnyZero && !qZero && UseSimdF32x4() && self.dim > 0 &&
+				qSlice.Len() >= self.dim && codeSlice.Len() >= self.ids.Len() * self.dim {
+			return self.SearchLayerSq8Simd4(qSlice, qSum, entry, entryDist, ef, layer, codeSlice)
 		}
 		let visCap = if ef * 8 > 512 { ef * 8 } else { 512 }
 		var vis = VisitedSet.WithCapacity(visCap)

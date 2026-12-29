@@ -2,13 +2,13 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure Lin embedded vector search index supporting exact `FlatIndex`, flat-arena `HnswIndex`, SIMD-accelerated distance kernels (`core.simd.{F32x4, F32x8}` gated by `core.cpu.Has(...)`, including `F32x4` `SearchLayer`/Flat fast paths, SQ8 SIMD kernels, and overflow-safe bounds checks), native IEEE-754 `F16` quantization (2× payload reduction) and SQ8 scalar quantization (4× payload reduction), metadata filtering, tombstones, and CRC32-verified single-file snapshots.
+Pure Lin embedded vector search index supporting exact `FlatIndex`, flat-arena `HnswIndex`, SIMD-accelerated distance kernels (`core.simd.{F32x4, F32x8, I32x4}` gated by `core.cpu.Has(...)`, including 16-byte pure-NEON SQ8 unpack kernels, 8-wide SIMD `F16 -> F32` decode kernels, `F32x4` `SearchLayer`/Flat fast paths, and overflow-safe bounds checks), zero-allocation `SearchScratch` / `*Into` search APIs, native IEEE-754 `F16` quantization (2× payload reduction) and SQ8 scalar quantization (4× payload reduction), metadata filtering, tombstones, and CRC32-verified single-file snapshots.
 
 Zero external dependencies. Pure Lin core runs on native, `wasm32`, and `js` targets (filesystem snapshot code in `src/snapshot.lin` and `src/snapshot_codec.lin` is isolated behind `@file:When(BuildTarget.HAS_FS)`).
 
 ## Requirements
 
-- Lin `>= 0.22.0` (`https://github.com/linlang-dev/lin`)
+- Lin `>= 0.22.0-rc.1` (`https://github.com/linlang-dev/lin`)
 
 ## Installation
 
@@ -16,7 +16,7 @@ Because the package name contains a hyphen, use the underscore inline-table alia
 
 ```toml
 [dependencies]
-vec_index = { pkg = "lin-community/vec-index", version = "0.2.4" }
+vec_index = { pkg = "lin-community/vec-index", version = "0.3.0" }
 ```
 
 ## Quick Start
@@ -43,6 +43,13 @@ let filter: Map[String, String] = Map.New()
 filter.Set("doc", "intro")
 let filtered = try idx.SearchFiltered(query.AsSlice(), 10, filter)
 
+// Zero-allocation hot-path search reusing caller-owned scratch + output buffer
+// (safe across concurrent searchers when each worker keeps its own SearchScratch):
+let scratch = vec_index.SearchScratch.New()
+let out: List[vec_index.SearchHit] = []
+try idx.SearchInto(query.AsSlice(), 10, scratch, out)
+try idx.SearchFilteredInto(query.AsSlice(), 10, filter, scratch, out)
+
 _ = idx.Delete(1)
 
 // Native targets with HAS_FS:
@@ -61,9 +68,9 @@ All `Search` and `SearchFiltered` results are ordered ascending (smaller `Search
 ## Public API Summary
 
 - Error types: `VecErrorKind` (`DimMismatch`, `InvalidVector`, `DuplicateId`, `NotFound`, `Corrupt`, `LimitExceeded`, `Io`), `VecError`
-- Configuration: `Metric` (`Cosine`, `L2`, `Dot`), `VecLimits` (`maxDim = 4096`, `maxVectors = 1000000`), `FlatOptions`, `HnswOptions`, `SearchHit`
-- Distance kernels (`@NoGC`, `core.simd.{F32x4, F32x8}` gated by `core.cpu.Has(...)` with scalar fallback): `DotF32`, `DotF32At`, `L2SqF32`, `L2SqF32At`, `CosineDistF32`, `SumF32`, `NormSqF64`, `DotSq8F32At`, `L2SqSq8F32At`, `DotSq8PairAt`, `L2SqSq8PairAt`, `Sq8EncodeAppend`, `NormalizeAppend`, `Sq8Dequant`, `F16EncodeValue`, `F16EncodeAppend`, `F16Dequant`, `DotF16F32At`, `L2SqF16F32At`, `DotF16PairAt`, `L2SqF16PairAt`, `IsFiniteF32`, `ValidateVectorCode`
-- Indexes (`FlatIndex` / `HnswIndex`): `New(opts)`, `Insert(id, vec, meta)`, `Delete(id)`, `Search(query, k)`, `SearchFiltered(query, k, filter)`, `Len()`, `SlotCount()`, `Dim()`, `MetricKind()`, `IsSq8()`, `IsF16()`, and on `HAS_FS` targets `Save(path)`, `Load(path)`, `LoadWithLimits(path, limits)`
+- Configuration & scratch: `Metric` (`Cosine`, `L2`, `Dot`), `VecLimits` (`maxDim = 4096`, `maxVectors = 1000000`), `FlatOptions`, `HnswOptions`, `SearchHit`, `SearchScratch` (`SearchScratch.New()`)
+- Distance kernels (`@NoGC`, `core.simd.{F32x4, F32x8, I32x4}` gated by `core.cpu.Has(...)` with scalar fallback): `DotF32`, `DotF32At`, `L2SqF32`, `L2SqF32At`, `CosineDistF32`, `SumF32`, `NormSqF64`, `DotSq8F32At`, `L2SqSq8F32At`, `DotSq8PairAt`, `L2SqSq8PairAt`, `Sq8EncodeAppend`, `NormalizeAppend`, `Sq8Dequant`, `F16EncodeValue`, `F16EncodeAppend`, `F16Dequant`, `DotF16F32At`, `L2SqF16F32At`, `DotF16PairAt`, `L2SqF16PairAt`, `IsFiniteF32`, `ValidateVectorCode`
+- Indexes (`FlatIndex` / `HnswIndex`): `New(opts)`, `Insert(id, vec, meta)`, `Delete(id)`, `Search(query, k)`, `SearchFiltered(query, k, filter)`, `SearchInto(query, k, scratch, out)`, `SearchFilteredInto(query, k, filter, scratch, out)`, `Len()`, `SlotCount()`, `Dim()`, `MetricKind()`, `IsSq8()`, `IsF16()`, and on `HAS_FS` targets `Save(path)`, `Load(path)`, `LoadWithLimits(path, limits)`
 
 ## Snapshot Format
 
@@ -83,24 +90,32 @@ lin test --no-cache --race -v .
 lin bench . --samples 5 --time 200ms
 ```
 
-Historical verification run on `aarch64-macos` (Lin 0.21.0); current package requires Lin `>= 0.22.0`:
+Verified on `aarch64-macos` with official `Lin 0.22.0-rc.1`:
 - `lin fmt --check .`: PASS
-- `lin check --deny-warnings .`: PASS
-- `lin test --no-cache -v .`: 13/13 PASS (3.24s; includes 260+ SIMD vs naive scalar differential checks across `F32x4`, `F32x8`, and scalar paths, native `F16` quantization differential & recall tests, and `TestHnswRecall10k128D` on `512 × 64D` clustered data)
-- `lin test --no-cache --race -v .`: 13/13 PASS (16.92s, zero data races; `TestConcurrentSearchRace` coordinates concurrent searchers with a non-serializing `Channel[I64].New(4)` token gate)
+- `lin check --deny-warnings --include-tests` (`native`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`): 4/4 PASS (`0` warnings)
+- `lin test --no-cache -v .`: 17/17 PASS (1.13s; includes SIMD vs scalar differential checks across F32, SQ8, and F16 edge dimensions, `SearchInto` parity & error checks, and `TestHnswRecall10k128D`)
+- `lin test --no-cache --race -v .`: 17/17 PASS (5.23s, zero data races across concurrent `Search` and per-worker `SearchScratch` `SearchInto` stress tests)
 
-## Performance Baselines
+## Performance Benchmarks (Apple M6, `Lin 0.22.0-rc.1 --opt speed`)
 
-Historical baseline measured with `lin bench . --samples 5 --time 200ms` on `aarch64-macos` (Lin 0.21.0, `core.simd.F32x4` NEON path, zero new `unsafe`):
+Measured back-to-back on Apple M6 (`aarch64-macos`, `Lin 0.22.0-rc.1 --opt speed`, strict `clang -O3 -mcpu=native` reference without `-ffast-math`):
 
-| Benchmark | Median | Throughput | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: |
-| `BenchDot1536` | 5.6 us | 2.05 GB/s | 0 B | 0 |
-| `BenchFlatSearch10k_128D` | 6.3 ms | - | 2.2 KB | 21 |
-| `BenchHnswSearch10k_128D` | 561.7 us | - | 9.5 KB | 35 |
-| `BenchHnswInsert1k_128D` | 2.90 s | - | 1.5 MB | 1205 |
+| Workload | `v0.2.5` (before) | `v0.3.0` (`Search` / kernel) | `v0.3.0` (`SearchInto`) | Speedup | C `-O3` ref |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `L2SqSq8Pair 1536D` | `4.816 us` | `0.259 us` | - | **18.6×** | `0.716 us` |
+| `FlatSearch SQ8 10k × 128D` (k=10) | `1678.0 us` | `191.2 us` | `193.8 us` | **8.8×** | `259.3 us` (scan) |
+| `DotSq8F32 1536D` | `1.485 us` | `0.194 us` | - | **7.7×** | `0.681 us` |
+| `L2SqSq8F32 1536D` | `1.493 us` | `0.229 us` | - | **6.5×** | - |
+| `DotSq8Pair 1536D` | `2.028 us` | `0.350 us` | - | **5.8×** | - |
+| `DotF16F32 1536D` | `7.174 us` | `1.294 us` | - | **5.5×** | - |
+| `FlatSearch F16 10k × 128D` (k=10) | `6687.0 us` | `1225.3 us` | - | **5.5×** | - |
+| `HnswSearch SQ8 2k × 128D` (k=10) | `133.9 us` | `57.6 us` | `44.8 us` | **3.0×** | - |
+| `HnswInsert SQ8 2k × 128D` | `688.1 ms` | `316.6 ms` | - | **2.2×** | - |
+| `HnswSearch F32 2k × 128D` (k=10) | `62.23 us` | `53.91 us` | `40.80 us` | **1.53×** | - |
+| `HnswInsert F32 2k × 128D` | `212.1 ms` | `157.7 ms` | - | **1.35×** | - |
+| `FlatSearch F32 10k × 128D` (k=10) | `128.1 us` | `109.9 us` | `107.3 us` | **1.19×** | `211.1 us` (scan) |
 
-Note: Distance kernels use safe `core.simd.F32x4`/`F32x8` construction (`F32x4.New` / `F32x8.FromHalves`) with runtime `core.cpu.Has(...)` dispatch and zero `unsafe` in `src/distance.lin` and `src/distance_f16.lin`. `HnswIndex.Insert` reuses an epoch-based visited tracker and scratch heaps (`HnswScratch`), keeping `Search`/`SearchFiltered` strictly read-only and race-free.
+Note: SQ8 kernels unpack 16 quantized bytes per iteration using `I32x4` zip-transposes and bit-exact IEEE-754 float conversion (`0..255` with `F32x4.Fma`), F16 kernels unpack 8 IEEE-754 half-floats per iteration with exact zero/subnormal/Inf/NaN handling, and `SearchInto`/`SearchFilteredInto` reuse caller-owned `SearchScratch` with O(1) epoch visited resets while keeping the index strictly read-only and race-free.
 
 ## Known Limitations
 

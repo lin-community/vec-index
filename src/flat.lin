@@ -192,6 +192,168 @@ def FlatIndex {
 		}
 	}
 
+	/// Dedicated F32 SIMD4 flat scan helper (keeps register allocation tight in the inner loop).
+	fun ScanFlatF32Simd4(
+		self,
+		qSlice: Slice[F32],
+		qZero: Bool,
+		dataSlice: Slice[F32],
+		cap: I64,
+		var heap: DistMaxHeap,
+	) {
+		let n = self.ids.Len()
+		let dim = self.dim
+		let isCosine = self.metric == .Cosine
+		let isL2 = self.metric == .L2
+		let delSlice = self.deleted.AsSlice()
+		let zeroSlice = self.isZero.AsSlice()
+		fixed (qSlice, dataSlice, delSlice, zeroSlice) {
+			// SAFETY: `qSlice.Len() >= dim`, `dataSlice.Len() >= n * dim`, and `delSlice`/`zeroSlice` have length `n`.
+			unsafe {
+				let pq = qSlice.AsPtr()
+				let pd = dataSlice.AsPtr()
+				let dp = delSlice.AsPtr()
+				let zp = zeroSlice.AsPtr()
+				var hLen: I64 = 0
+				var worstDist: F32 = 0.0 as F32
+				var i: I64 = 0
+				for i < n {
+					if !(*(dp + i)) {
+						let pVec = pd + i * dim
+						let d = if isL2 {
+							L2SqF32PtrSimd4(pq, pVec, dim)
+						} else if isCosine {
+							if qZero || *(zp + i) {
+								1.0 as F32
+							} else {
+								1.0 as F32 - DotF32PtrSimd4(pq, pVec, dim)
+							}
+						} else {
+							0.0 as F32 - DotF32PtrSimd4(pq, pVec, dim)
+						}
+						if hLen < cap {
+							heap.Push(d, i as I32)
+							hLen += 1
+							worstDist = heap.PeekDist()
+						} else if d < worstDist {
+							heap.ReplaceTop(d, i as I32)
+							worstDist = heap.PeekDist()
+						}
+					}
+					i += 1
+				}
+			}
+		}
+	}
+
+	/// Dedicated SQ8 SIMD flat scan helper (outer `fixed` pin + 16-byte NEON SQ8 unpack).
+	fun ScanFlatSq8Simd4(
+		self,
+		qSlice: Slice[F32],
+		qZero: Bool,
+		qSum: F32,
+		codeSlice: Slice[U8],
+		cap: I64,
+		var heap: DistMaxHeap,
+	) {
+		let n = self.ids.Len()
+		let dim = self.dim
+		let isCosine = self.metric == .Cosine
+		let isL2 = self.metric == .L2
+		let delSlice = self.deleted.AsSlice()
+		let zeroSlice = self.isZero.AsSlice()
+		let minSlice = self.sq8Min.AsSlice()
+		let scaleSlice = self.sq8Scale.AsSlice()
+		fixed (qSlice, codeSlice, delSlice, zeroSlice) {
+			fixed (minSlice, scaleSlice) {
+				// SAFETY: all slices are pinned and verified to cover `n` slots (`n * dim` bytes).
+				unsafe {
+					let pq = qSlice.AsPtr()
+					let pc = codeSlice.AsPtr()
+					let dp = delSlice.AsPtr()
+					let zp = zeroSlice.AsPtr()
+					let mp = minSlice.AsPtr()
+					let sp = scaleSlice.AsPtr()
+					var hLen: I64 = 0
+					var worstDist: F32 = 0.0 as F32
+					var i: I64 = 0
+					for i < n {
+						if !(*(dp + i)) {
+							let pCode = pc + i * dim
+							let d = if isL2 {
+								L2SqSq8F32PtrSimd(pq, pCode, dim, *(mp + i), *(sp + i))
+							} else if isCosine {
+								if qZero || *(zp + i) {
+									1.0 as F32
+								} else {
+									1.0 as F32 - DotSq8F32PtrSimd(pq, pCode, dim, *(mp + i), *(sp + i), qSum)
+								}
+							} else {
+								0.0 as F32 - DotSq8F32PtrSimd(pq, pCode, dim, *(mp + i), *(sp + i), qSum)
+							}
+							if hLen < cap {
+								heap.Push(d, i as I32)
+								hLen += 1
+								worstDist = heap.PeekDist()
+							} else if d < worstDist {
+								heap.ReplaceTop(d, i as I32)
+								worstDist = heap.PeekDist()
+							}
+						}
+						i += 1
+					}
+				}
+			}
+		}
+	}
+
+	/// Dedicated F16 SIMD flat scan helper (outer `fixed` pin + 8-wide NEON F16 unpack).
+	fun ScanFlatF16Simd4(self, qSlice: Slice[F32], qZero: Bool, f16Slice: Slice[F16], cap: I64, var heap: DistMaxHeap) {
+		let n = self.ids.Len()
+		let dim = self.dim
+		let isCosine = self.metric == .Cosine
+		let isL2 = self.metric == .L2
+		let delSlice = self.deleted.AsSlice()
+		let zeroSlice = self.isZero.AsSlice()
+		fixed (qSlice, f16Slice, delSlice, zeroSlice) {
+			// SAFETY: all slices are pinned and verified to cover `n` slots (`n * dim` F16 elements).
+			unsafe {
+				let pq = qSlice.AsPtr()
+				let pf = f16Slice.AsPtr()
+				let dp = delSlice.AsPtr()
+				let zp = zeroSlice.AsPtr()
+				var hLen: I64 = 0
+				var worstDist: F32 = 0.0 as F32
+				var i: I64 = 0
+				for i < n {
+					if !(*(dp + i)) {
+						let pVec = pf + i * dim
+						let d = if isL2 {
+							L2SqF16F32PtrSimd(pq, pVec, dim)
+						} else if isCosine {
+							if qZero || *(zp + i) {
+								1.0 as F32
+							} else {
+								1.0 as F32 - DotF16F32PtrSimd(pq, pVec, dim)
+							}
+						} else {
+							0.0 as F32 - DotF16F32PtrSimd(pq, pVec, dim)
+						}
+						if hLen < cap {
+							heap.Push(d, i as I32)
+							hLen += 1
+							worstDist = heap.PeekDist()
+						} else if d < worstDist {
+							heap.ReplaceTop(d, i as I32)
+							worstDist = heap.PeekDist()
+						}
+					}
+					i += 1
+				}
+			}
+		}
+	}
+
 	/// Searches for the `k` nearest live vectors matching `filter` (read-only and race-safe).
 	pub fun SearchFiltered(self, query: Slice[F32], k: I64, filter: Map[String, String]) -> List[SearchHit] ! VecError {
 		let vcode = ValidateVectorCode(query, self.dim)
@@ -228,42 +390,25 @@ def FlatIndex {
 		var heap = DistMaxHeap.WithCapacity(cap)
 		let n = self.ids.Len()
 		let dim = self.dim
-		if !hasFilter && !self.useSq8 && !self.useF16 && UseSimdF32x4() && !UseSimdF32x8() &&
-				dim > 0 && qSlice.Len() >= dim && dataSlice.Len() >= n * dim {
-			let isCosine = self.metric == .Cosine
-			let isL2 = self.metric == .L2
-			let delSlice = self.deleted.AsSlice()
-			let zeroSlice = self.isZero.AsSlice()
-			fixed (qSlice, dataSlice, delSlice, zeroSlice) {
-				// SAFETY: `qSlice.Len() >= dim`, `dataSlice.Len() >= n * dim`, and `delSlice`/`zeroSlice` have length `n`.
-				unsafe {
-					let pq = qSlice.AsPtr()
-					let pd = dataSlice.AsPtr()
-					let dp = delSlice.AsPtr()
-					let zp = zeroSlice.AsPtr()
-					var i: I64 = 0
-					for i < n {
-						if !(*(dp + i)) {
-							let pVec = pd + i * dim
-							let d = if isL2 {
-								L2SqF32PtrSimd4(pq, pVec, dim)
-							} else if isCosine {
-								if qZero || *(zp + i) {
-									1.0 as F32
-								} else {
-									1.0 as F32 - DotF32PtrSimd4(pq, pVec, dim)
-								}
-							} else {
-								0.0 as F32 - DotF32PtrSimd4(pq, pVec, dim)
-							}
-							if heap.Len() < cap {
-								heap.Push(d, i as I32)
-							} else if d < heap.PeekDist() {
-								heap.ReplaceTop(d, i as I32)
-							}
+		if !hasFilter && UseSimdF32x4() && !UseSimdF32x8() && dim > 0 && qSlice.Len() >= dim {
+			if !self.useSq8 && !self.useF16 && dataSlice.Len() >= n * dim {
+				self.ScanFlatF32Simd4(qSlice, qZero, dataSlice, cap, var heap)
+			} else if self.useSq8 && codeSlice.Len() >= n * dim {
+				self.ScanFlatSq8Simd4(qSlice, qZero, qSum, codeSlice, cap, var heap)
+			} else if self.useF16 && f16Slice.Len() >= n * dim {
+				self.ScanFlatF16Simd4(qSlice, qZero, f16Slice, cap, var heap)
+			} else {
+				var i: I64 = 0
+				for i < n {
+					if !self.deleted[i] {
+						let d = self.DistSlot(qSlice, qZero, qSum, i, dataSlice, f16Slice, codeSlice)
+						if heap.Len() < cap {
+							heap.Push(d, i as I32)
+						} else if d < heap.PeekDist() {
+							heap.ReplaceTop(d, i as I32)
 						}
-						i += 1
 					}
+					i += 1
 				}
 			}
 		} else {

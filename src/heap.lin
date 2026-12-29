@@ -1,5 +1,8 @@
 //! Flat-array binary heaps, open-addressing visited set, and deterministic PRNG.
 
+import core.mem
+import core.simd
+
 /// Parallel-array binary min-heap keyed by `F32` distance (smallest on top).
 struct DistMinHeap {
 	dists: List[F32]
@@ -268,10 +271,28 @@ def VisitedSet {
 			cap = cap << 1
 		}
 		let slots = List[I32].WithCapacity(cap)
-		var i: I64 = 0
-		for i < cap {
-			slots.Push(-1)
-			i += 1
+		// SAFETY: `slots` has capacity `cap`; all `cap` elements are initialized to `-1` below.
+		unsafe {
+			slots.SetLen(cap)
+		}
+		fixed (slots) {
+			// SAFETY: `slots` has length `cap` (power of 2 >= 64) and is pinned.
+			unsafe {
+				let sp = slots.AsPtr()
+				let negOne = simd.I32x4.Splat(-1i32)
+				var i: I64 = 0
+				for i + 16 <= cap {
+					negOne.Store(sp + i)
+					negOne.Store(sp + i + 4)
+					negOne.Store(sp + i + 8)
+					negOne.Store(sp + i + 12)
+					i += 16
+				}
+				for i < cap {
+					*(sp + i) = -1i32
+					i += 1
+				}
+			}
 		}
 		VisitedSet{ slots: slots; count: 0; mask: cap - 1 }
 	}
@@ -280,13 +301,31 @@ def VisitedSet {
 		let newCap = self.slots.Len() * 2
 		let newMask = newCap - 1
 		let next = List[I32].WithCapacity(newCap)
-		var i: I64 = 0
-		for i < newCap {
-			next.Push(-1)
-			i += 1
+		// SAFETY: `next` has capacity `newCap`; all `newCap` elements are initialized to `-1` below.
+		unsafe {
+			next.SetLen(newCap)
+		}
+		fixed (next) {
+			// SAFETY: `next` has length `newCap` (power of 2 >= 128) and is pinned.
+			unsafe {
+				let np = next.AsPtr()
+				let negOne = simd.I32x4.Splat(-1i32)
+				var i: I64 = 0
+				for i + 16 <= newCap {
+					negOne.Store(np + i)
+					negOne.Store(np + i + 4)
+					negOne.Store(np + i + 8)
+					negOne.Store(np + i + 12)
+					i += 16
+				}
+				for i < newCap {
+					*(np + i) = -1i32
+					i += 1
+				}
+			}
 		}
 		let oldLen = self.slots.Len()
-		i = 0
+		var i: I64 = 0
 		for i < oldLen {
 			let v = self.slots[i]
 			if v >= 0 {
@@ -383,19 +422,31 @@ def EpochVisited {
 
 	fun Prepare(var self, nodeCount: I64) {
 		if self.marks.Len() < nodeCount {
-			self.marks.Reserve(nodeCount - self.marks.Len())
-			for self.marks.Len() < nodeCount {
-				self.marks.Push(0)
+			let oldLen = self.marks.Len()
+			let extra = nodeCount - oldLen
+			self.marks.Reserve(extra)
+			// SAFETY: `self.marks` reserved `extra` elements; immediately zero-filled below.
+			unsafe {
+				self.marks.SetLen(nodeCount)
+			}
+			fixed (self.marks) {
+				// SAFETY: `self.marks` is pinned with length `nodeCount`; `extra * 4` bytes are in bounds.
+				unsafe {
+					mem.Zero((self.marks.AsPtr() + oldLen) as *U8, extra * 4)
+				}
 			}
 		}
 		self.epoch += 1
 		if self.epoch <= 0 {
 			self.epoch = 1
-			var i: I64 = 0
 			let n = self.marks.Len()
-			for i < n {
-				self.marks[i] = 0
-				i += 1
+			if n > 0 {
+				fixed (self.marks) {
+					// SAFETY: `self.marks` is pinned with length `n`; `n * 4` bytes are in bounds.
+					unsafe {
+						mem.Zero(self.marks.AsPtr() as *U8, n * 4)
+					}
+				}
 			}
 		}
 	}

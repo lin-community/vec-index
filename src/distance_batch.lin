@@ -1,0 +1,360 @@
+//! Zero-GC SIMD SQ8 (`I32x4` + 16-byte NEON unpack) and 8-wide NEON `F16 -> F32` distance kernels.
+@file:NoGC
+// SAFETY: every function in this file is `unsafe` and requires callers to pin and bounds-check all raw pointer ranges `[0..dim)`.
+@file:Unsafe
+
+import core.math
+import core.mem
+import core.simd
+
+// --- Pure-NEON 16-Byte SQ8 Kernels (`I32x4` transpose + IEEE-754 exact 0..255 float unpack) ---
+
+/// Asymmetric SQ8 dot product over pinned raw pointers (`16 bytes/iter` via `I32x4` 8-zip transpose + `F32x4.Fma`).
+@Inline
+unsafe fun DotSq8F32PtrSimd(pq: *F32, pc: *U8, dim: I64, vmin: F32, scale: F32, qSum: F32) -> F32 {
+	let maskFF = simd.I32x4.Splat(0xFFi32)
+	let magic = simd.I32x4.Splat(0x4B000000i32)
+	let bias = simd.F32x4.Splat(8388608.0f32)
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var acc2 = simd.F32x4.Zero()
+	var acc3 = simd.F32x4.Zero()
+	var i: I64 = 0
+	for dim - i >= 16 {
+		let v = simd.I32x4.Load((pc + i) as *I32)
+		let r0 = v & maskFF
+		let r1 = v.ShrU(8i32) & maskFF
+		let r2 = v.ShrU(16i32) & maskFF
+		let r3 = v.ShrU(24i32)
+		let u0 = r0.ZipLo(r2)
+		let u1 = r1.ZipLo(r3)
+		let u2 = r0.ZipHi(r2)
+		let u3 = r1.ZipHi(r3)
+		let c0 = mem.BitCast[simd.F32x4, simd.I32x4](u0.ZipLo(u1) | magic) - bias
+		let c1 = mem.BitCast[simd.F32x4, simd.I32x4](u0.ZipHi(u1) | magic) - bias
+		let c2 = mem.BitCast[simd.F32x4, simd.I32x4](u2.ZipLo(u3) | magic) - bias
+		let c3 = mem.BitCast[simd.F32x4, simd.I32x4](u2.ZipHi(u3) | magic) - bias
+		acc0 = simd.F32x4.Load(pq + i).Fma(c0, acc0)
+		acc1 = simd.F32x4.Load(pq + i + 4).Fma(c1, acc1)
+		acc2 = simd.F32x4.Load(pq + i + 8).Fma(c2, acc2)
+		acc3 = simd.F32x4.Load(pq + i + 12).Fma(c3, acc3)
+		i += 16
+	}
+	var acc = (acc0 + acc1 + (acc2 + acc3)).Sum()
+	for i < dim {
+		acc += *(pq + i) * *(pc + i) as I64 as F32
+		i += 1
+	}
+	vmin * qSum + scale * acc
+}
+
+/// Asymmetric SQ8 squared L2 distance over pinned raw pointers (`16 bytes/iter`).
+@Inline
+unsafe fun L2SqSq8F32PtrSimd(pq: *F32, pc: *U8, dim: I64, vmin: F32, scale: F32) -> F32 {
+	let maskFF = simd.I32x4.Splat(0xFFi32)
+	let magic = simd.I32x4.Splat(0x4B000000i32)
+	let bias = simd.F32x4.Splat(8388608.0f32)
+	let vMin = simd.F32x4.Splat(vmin)
+	let vScale = simd.F32x4.Splat(scale)
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var acc2 = simd.F32x4.Zero()
+	var acc3 = simd.F32x4.Zero()
+	var i: I64 = 0
+	for dim - i >= 16 {
+		let v = simd.I32x4.Load((pc + i) as *I32)
+		let r0 = v & maskFF
+		let r1 = v.ShrU(8i32) & maskFF
+		let r2 = v.ShrU(16i32) & maskFF
+		let r3 = v.ShrU(24i32)
+		let u0 = r0.ZipLo(r2)
+		let u1 = r1.ZipLo(r3)
+		let u2 = r0.ZipHi(r2)
+		let u3 = r1.ZipHi(r3)
+		let c0 = mem.BitCast[simd.F32x4, simd.I32x4](u0.ZipLo(u1) | magic) - bias
+		let c1 = mem.BitCast[simd.F32x4, simd.I32x4](u0.ZipHi(u1) | magic) - bias
+		let c2 = mem.BitCast[simd.F32x4, simd.I32x4](u2.ZipLo(u3) | magic) - bias
+		let c3 = mem.BitCast[simd.F32x4, simd.I32x4](u2.ZipHi(u3) | magic) - bias
+		let d0 = simd.F32x4.Load(pq + i) - c0.Fma(vScale, vMin)
+		let d1 = simd.F32x4.Load(pq + i + 4) - c1.Fma(vScale, vMin)
+		let d2 = simd.F32x4.Load(pq + i + 8) - c2.Fma(vScale, vMin)
+		let d3 = simd.F32x4.Load(pq + i + 12) - c3.Fma(vScale, vMin)
+		acc0 = d0.Fma(d0, acc0)
+		acc1 = d1.Fma(d1, acc1)
+		acc2 = d2.Fma(d2, acc2)
+		acc3 = d3.Fma(d3, acc3)
+		i += 16
+	}
+	var sum = (acc0 + acc1 + (acc2 + acc3)).Sum()
+	for i < dim {
+		let d = *(pq + i) - (vmin + scale * *(pc + i) as I64 as F32)
+		sum += d * d
+		i += 1
+	}
+	sum
+}
+
+/// Symmetric SQ8 dot product over pinned raw pointers using exact-integer chunked `F32x4.Fma` (`16 bytes/iter`).
+/// Each 256-byte chunk keeps every `F32x4` lane strictly below 4.2M < 2^24 (0-ULP bit-exact integer accumulation).
+@Inline
+unsafe fun DotSq8PairPtrSimd(pa: *U8, aMin: F32, aScale: F32, pb: *U8, bMin: F32, bScale: F32, dim: I64) -> F32 {
+	let maskFF = simd.I32x4.Splat(0xFFi32)
+	let magic = simd.I32x4.Splat(0x4B000000i32)
+	let bias = simd.F32x4.Splat(8388608.0f32)
+	var sumA: F64 = 0.0
+	var sumB: F64 = 0.0
+	var sumAB: F64 = 0.0
+	var i: I64 = 0
+	for dim - i >= 16 {
+		let chunkEnd = math.MinI64(i + 256, dim - (dim - i) % 16)
+		var vSumA = simd.F32x4.Zero()
+		var vSumB = simd.F32x4.Zero()
+		var vAB0 = simd.F32x4.Zero()
+		var vAB1 = simd.F32x4.Zero()
+		var vAB2 = simd.F32x4.Zero()
+		var vAB3 = simd.F32x4.Zero()
+		for i < chunkEnd {
+			let va = simd.I32x4.Load((pa + i) as *I32)
+			let vb = simd.I32x4.Load((pb + i) as *I32)
+			let fa0 = mem.BitCast[simd.F32x4, simd.I32x4]((va & maskFF) | magic) - bias
+			let fb0 = mem.BitCast[simd.F32x4, simd.I32x4]((vb & maskFF) | magic) - bias
+			let fa1 = mem.BitCast[simd.F32x4, simd.I32x4]((va.ShrU(8i32) & maskFF) | magic) - bias
+			let fb1 = mem.BitCast[simd.F32x4, simd.I32x4]((vb.ShrU(8i32) & maskFF) | magic) - bias
+			let fa2 = mem.BitCast[simd.F32x4, simd.I32x4]((va.ShrU(16i32) & maskFF) | magic) - bias
+			let fb2 = mem.BitCast[simd.F32x4, simd.I32x4]((vb.ShrU(16i32) & maskFF) | magic) - bias
+			let fa3 = mem.BitCast[simd.F32x4, simd.I32x4](va.ShrU(24i32) | magic) - bias
+			let fb3 = mem.BitCast[simd.F32x4, simd.I32x4](vb.ShrU(24i32) | magic) - bias
+			vSumA = vSumA + (fa0 + fa1) + (fa2 + fa3)
+			vSumB = vSumB + (fb0 + fb1) + (fb2 + fb3)
+			vAB0 = fa0.Fma(fb0, vAB0)
+			vAB1 = fa1.Fma(fb1, vAB1)
+			vAB2 = fa2.Fma(fb2, vAB2)
+			vAB3 = fa3.Fma(fb3, vAB3)
+			i += 16
+		}
+		sumA += vSumA.Sum() as F64
+		sumB += vSumB.Sum() as F64
+		sumAB += (vAB0 + vAB1).Sum() as F64 + (vAB2 + vAB3).Sum() as F64
+	}
+	for i < dim {
+		let av = *(pa + i) as I64 as F64
+		let bv = *(pb + i) as I64 as F64
+		sumA += av
+		sumB += bv
+		sumAB += av * bv
+		i += 1
+	}
+	dim as F32 * aMin * bMin + aMin * bScale * sumB as F32 + bMin * aScale * sumA as F32 +
+		aScale * bScale * sumAB as F32
+}
+
+/// Symmetric SQ8 squared L2 distance over pinned raw pointers using pure `I32x4` + `F32x4` SIMD (`16 bytes/iter`).
+@Inline
+unsafe fun L2SqSq8PairPtrSimd(pa: *U8, aMin: F32, aScale: F32, pb: *U8, bMin: F32, bScale: F32, dim: I64) -> F32 {
+	let maskFF = simd.I32x4.Splat(0xFFi32)
+	let magic = simd.I32x4.Splat(0x4B000000i32)
+	let bias = simd.F32x4.Splat(8388608.0f32)
+	let vDMin = simd.F32x4.Splat(aMin - bMin)
+	let vAScale = simd.F32x4.Splat(aScale)
+	let vNegBScale = simd.F32x4.Splat(0.0f32 - bScale)
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var acc2 = simd.F32x4.Zero()
+	var acc3 = simd.F32x4.Zero()
+	var i: I64 = 0
+	for dim - i >= 16 {
+		let va = simd.I32x4.Load((pa + i) as *I32)
+		let vb = simd.I32x4.Load((pb + i) as *I32)
+		let fa0 = mem.BitCast[simd.F32x4, simd.I32x4]((va & maskFF) | magic) - bias
+		let fb0 = mem.BitCast[simd.F32x4, simd.I32x4]((vb & maskFF) | magic) - bias
+		let fa1 = mem.BitCast[simd.F32x4, simd.I32x4]((va.ShrU(8i32) & maskFF) | magic) - bias
+		let fb1 = mem.BitCast[simd.F32x4, simd.I32x4]((vb.ShrU(8i32) & maskFF) | magic) - bias
+		let fa2 = mem.BitCast[simd.F32x4, simd.I32x4]((va.ShrU(16i32) & maskFF) | magic) - bias
+		let fb2 = mem.BitCast[simd.F32x4, simd.I32x4]((vb.ShrU(16i32) & maskFF) | magic) - bias
+		let fa3 = mem.BitCast[simd.F32x4, simd.I32x4](va.ShrU(24i32) | magic) - bias
+		let fb3 = mem.BitCast[simd.F32x4, simd.I32x4](vb.ShrU(24i32) | magic) - bias
+		let d0 = fb0.Fma(vNegBScale, fa0.Fma(vAScale, vDMin))
+		let d1 = fb1.Fma(vNegBScale, fa1.Fma(vAScale, vDMin))
+		let d2 = fb2.Fma(vNegBScale, fa2.Fma(vAScale, vDMin))
+		let d3 = fb3.Fma(vNegBScale, fa3.Fma(vAScale, vDMin))
+		acc0 = d0.Fma(d0, acc0)
+		acc1 = d1.Fma(d1, acc1)
+		acc2 = d2.Fma(d2, acc2)
+		acc3 = d3.Fma(d3, acc3)
+		i += 16
+	}
+	var sum = (acc0 + acc1 + (acc2 + acc3)).Sum()
+	let dMin = aMin - bMin
+	for i < dim {
+		let d = dMin + aScale * *(pa + i) as I64 as F32 - bScale * *(pb + i) as I64 as F32
+		sum += d * d
+		i += 1
+	}
+	sum
+}
+
+// --- 8-Wide Pure-NEON Bit-Exact F16 -> F32 Kernels (with exact zero/subnormal/Inf/NaN fallback) ---
+
+/// Unpacks 8 contiguous `F16` values at `pd` into two `F32x4` vectors.
+/// Normal finite IEEE-754 binary16 lanes (exponent in 1..30) use pure 128-bit NEON bitwise shifts;
+/// any block containing zero, subnormal, Inf, or NaN falls back to exact `F16 as F32` conversion.
+@Inline
+unsafe fun Load8F16AsF32x4(pd: *F16) -> struct(simd.F32x4, simd.F32x4) {
+	let raw = simd.I32x4.Load(pd as *I32)
+	let maskFFFF = simd.I32x4.Splat(0xFFFFi32)
+	let lo = raw & maskFFFF
+	let hi = raw.ShrU(16i32)
+	let expMask = simd.I32x4.Splat(0x7C00i32)
+	let c0400 = simd.I32x4.Splat(0x0400i32)
+	let c7800 = simd.I32x4.Splat(0x7800i32)
+	let eLo = lo & expMask
+	let eHi = hi & expMask
+	let bad = eLo - c0400 | c7800 - eLo | eHi - c0400 | c7800 - eHi
+	if (bad.x0 | bad.x1 | bad.x2 | bad.x3) >= 0i32 {
+		let signMask = simd.I32x4.Splat(0x8000i32)
+		let absMask = simd.I32x4.Splat(0x7FFFi32)
+		let bias = simd.I32x4.Splat(0x38000000i32)
+		let p0 = lo.ZipLo(hi)
+		let p1 = lo.ZipHi(hi)
+		let f0 = mem.BitCast[simd.F32x4, simd.I32x4]((p0 & signMask).Shl(16i32) | (p0 & absMask).Shl(13i32) + bias)
+		let f1 = mem.BitCast[simd.F32x4, simd.I32x4]((p1 & signMask).Shl(16i32) | (p1 & absMask).Shl(13i32) + bias)
+		return .(f0, f1)
+	}
+	.(simd.F32x4.New(*(pd + 0) as F32, *(pd + 1) as F32, *(pd + 2) as F32, *(pd + 3) as F32), simd.F32x4.New(*(pd + 4) as F32, *(pd + 5) as F32, *(pd + 6) as F32, *(pd + 7) as F32))
+}
+
+/// Asymmetric F16 dot product over pinned raw pointers (`16 elements/iter` via NEON F16 unpack + `F32x4.Fma`).
+@Inline
+unsafe fun DotF16F32PtrSimd(pq: *F32, pd: *F16, dim: I64) -> F32 {
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var acc2 = simd.F32x4.Zero()
+	var acc3 = simd.F32x4.Zero()
+	var i: I64 = 0
+	for dim - i >= 16 {
+		let pair0 = Load8F16AsF32x4(pd + i)
+		let pair1 = Load8F16AsF32x4(pd + i + 8)
+		acc0 = simd.F32x4.Load(pq + i).Fma(pair0.0, acc0)
+		acc1 = simd.F32x4.Load(pq + i + 4).Fma(pair0.1, acc1)
+		acc2 = simd.F32x4.Load(pq + i + 8).Fma(pair1.0, acc2)
+		acc3 = simd.F32x4.Load(pq + i + 12).Fma(pair1.1, acc3)
+		i += 16
+	}
+	for dim - i >= 8 {
+		let pair0 = Load8F16AsF32x4(pd + i)
+		acc0 = simd.F32x4.Load(pq + i).Fma(pair0.0, acc0)
+		acc1 = simd.F32x4.Load(pq + i + 4).Fma(pair0.1, acc1)
+		i += 8
+	}
+	var sum = (acc0 + acc1 + (acc2 + acc3)).Sum()
+	for i < dim {
+		sum += *(pq + i) * *(pd + i) as F32
+		i += 1
+	}
+	sum
+}
+
+/// Asymmetric F16 squared L2 distance over pinned raw pointers (`16 elements/iter` via NEON F16 unpack + `F32x4.Fma`).
+@Inline
+unsafe fun L2SqF16F32PtrSimd(pq: *F32, pd: *F16, dim: I64) -> F32 {
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var acc2 = simd.F32x4.Zero()
+	var acc3 = simd.F32x4.Zero()
+	var i: I64 = 0
+	for dim - i >= 16 {
+		let pair0 = Load8F16AsF32x4(pd + i)
+		let pair1 = Load8F16AsF32x4(pd + i + 8)
+		let d0 = simd.F32x4.Load(pq + i) - pair0.0
+		let d1 = simd.F32x4.Load(pq + i + 4) - pair0.1
+		let d2 = simd.F32x4.Load(pq + i + 8) - pair1.0
+		let d3 = simd.F32x4.Load(pq + i + 12) - pair1.1
+		acc0 = d0.Fma(d0, acc0)
+		acc1 = d1.Fma(d1, acc1)
+		acc2 = d2.Fma(d2, acc2)
+		acc3 = d3.Fma(d3, acc3)
+		i += 16
+	}
+	for dim - i >= 8 {
+		let pair0 = Load8F16AsF32x4(pd + i)
+		let d0 = simd.F32x4.Load(pq + i) - pair0.0
+		let d1 = simd.F32x4.Load(pq + i + 4) - pair0.1
+		acc0 = d0.Fma(d0, acc0)
+		acc1 = d1.Fma(d1, acc1)
+		i += 8
+	}
+	var sum = (acc0 + acc1 + (acc2 + acc3)).Sum()
+	for i < dim {
+		let d = *(pq + i) - *(pd + i) as F32
+		sum += d * d
+		i += 1
+	}
+	sum
+}
+
+/// Symmetric F16 dot product over pinned raw pointers (`16 elements/iter` via NEON F16 unpack + `F32x4.Fma`).
+@Inline
+unsafe fun DotF16PairPtrSimd(pa: *F16, pb: *F16, dim: I64) -> F32 {
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var i: I64 = 0
+	for dim - i >= 8 {
+		let a = Load8F16AsF32x4(pa + i)
+		let b = Load8F16AsF32x4(pb + i)
+		acc0 = a.0.Fma(b.0, acc0)
+		acc1 = a.1.Fma(b.1, acc1)
+		i += 8
+	}
+	var sum = (acc0 + acc1).Sum()
+	for i < dim {
+		sum += *(pa + i) as F32 * *(pb + i) as F32
+		i += 1
+	}
+	sum
+}
+
+/// Symmetric F16 squared L2 distance over pinned raw pointers (`8 elements/iter` via NEON F16 unpack + `F32x4.Fma`).
+@Inline
+unsafe fun L2SqF16PairPtrSimd(pa: *F16, pb: *F16, dim: I64) -> F32 {
+	var acc0 = simd.F32x4.Zero()
+	var acc1 = simd.F32x4.Zero()
+	var i: I64 = 0
+	for dim - i >= 8 {
+		let a = Load8F16AsF32x4(pa + i)
+		let b = Load8F16AsF32x4(pb + i)
+		let d0 = a.0 - b.0
+		let d1 = a.1 - b.1
+		acc0 = d0.Fma(d0, acc0)
+		acc1 = d1.Fma(d1, acc1)
+		i += 8
+	}
+	var sum = (acc0 + acc1).Sum()
+	for i < dim {
+		let d = *(pa + i) as F32 - *(pb + i) as F32
+		sum += d * d
+		i += 1
+	}
+	sum
+}
+
+/// Scales `src[0..dim]` by `invNorm` into `dst[0..dim]` using 4-way unrolled `F32x4` SIMD.
+@Inline
+unsafe fun ScaleF32PtrSimd4(src: *F32, dst: *F32, dim: I64, invNorm: F32) {
+	let sv = simd.F32x4.Splat(invNorm)
+	var i: I64 = 0
+	for dim - i >= 16 {
+		(simd.F32x4.Load(src + i) * sv).Store(dst + i)
+		(simd.F32x4.Load(src + i + 4) * sv).Store(dst + i + 4)
+		(simd.F32x4.Load(src + i + 8) * sv).Store(dst + i + 8)
+		(simd.F32x4.Load(src + i + 12) * sv).Store(dst + i + 12)
+		i += 16
+	}
+	for dim - i >= 4 {
+		(simd.F32x4.Load(src + i) * sv).Store(dst + i)
+		i += 4
+	}
+	for i < dim {
+		*(dst + i) = *(src + i) * invNorm
+		i += 1
+	}
+}

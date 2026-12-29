@@ -1,0 +1,555 @@
+//! Zero-allocation reusable search scratch (`SearchScratch`) and `*Into` search APIs
+//! for `HnswIndex` and `FlatIndex`.
+//!
+//! Each goroutine/worker owns its own `SearchScratch` instance, keeping concurrent searches
+//! 100% read-only on the index and race-free (`--race` clean) with O(1) epoch visited reset
+//! and zero per-query heap/buffer allocations in the search hot path.
+
+import core.mem
+
+/// Caller-owned reusable search scratch buffers (create one per worker/coroutine for race-free reuse).
+pub struct SearchScratch {
+	visMarks: List[I32]
+	visEpoch: List[I32]
+	candsDists: List[F32]
+	candsIds: List[I32]
+	resDists: List[F32]
+	resIds: List[I32]
+	outDists: List[F32]
+	outIds: List[I32]
+	normBuf: List[F32]
+	tmpDists: List[F32]
+	tmpSlots: List[I32]
+}
+
+def SearchScratch {
+	/// Allocates a new reusable `SearchScratch` with sensible initial capacities.
+	pub fun New() -> SearchScratch {
+		let ep = List[I32].WithCapacity(1)
+		ep.Push(0i32)
+		SearchScratch{
+			visMarks: List[I32].WithCapacity(256)
+			visEpoch: ep
+			candsDists: List[F32].WithCapacity(128)
+			candsIds: List[I32].WithCapacity(128)
+			resDists: List[F32].WithCapacity(128)
+			resIds: List[I32].WithCapacity(128)
+			outDists: List[F32].WithCapacity(32)
+			outIds: List[I32].WithCapacity(32)
+			normBuf: List[F32].WithCapacity(128)
+			tmpDists: List[F32].WithCapacity(32)
+			tmpSlots: List[I32].WithCapacity(32)
+		}
+	}
+
+	/// Prepares O(1) epoch visited tracking for `nodeCount` slots and returns the active epoch token.
+	fun PrepareVisited(self, nodeCount: I64) -> I32 {
+		if self.visMarks.Len() < nodeCount {
+			let oldLen = self.visMarks.Len()
+			let extra = nodeCount - oldLen
+			self.visMarks.Reserve(extra)
+			// SAFETY: `self.visMarks` reserved `extra` elements; immediately zero-filled below.
+			unsafe {
+				self.visMarks.SetLen(nodeCount)
+			}
+			fixed (self.visMarks) {
+				// SAFETY: `self.visMarks` is pinned with length `nodeCount`; `extra * 4` bytes are in bounds.
+				unsafe {
+					mem.Zero((self.visMarks.AsPtr() + oldLen) as *U8, extra * 4)
+				}
+			}
+		}
+		var ep = self.visEpoch[0] + 1i32
+		if ep <= 0i32 {
+			ep = 1i32
+			let n = self.visMarks.Len()
+			if n > 0 {
+				fixed (self.visMarks) {
+					// SAFETY: `self.visMarks` is pinned with length `n`; `n * 4` bytes are in bounds.
+					unsafe {
+						mem.Zero(self.visMarks.AsPtr() as *U8, n * 4)
+					}
+				}
+			}
+		}
+		self.visEpoch[0] = ep
+		ep
+	}
+}
+
+fun DrainHeapIntoOut(
+	var heap: DistMaxHeap,
+	scratch: SearchScratch,
+	slotIds: List[I64],
+	metas: List[Map[String, String]],
+	out: List[SearchHit],
+) {
+	out.Clear()
+	let n = heap.Len()
+	if n == 0 {
+		return
+	}
+	scratch.tmpDists.Clear()
+	scratch.tmpSlots.Clear()
+	scratch.tmpDists.Reserve(n)
+	scratch.tmpSlots.Reserve(n)
+	// SAFETY: both buffers reserved `n` elements; all `n` slots are overwritten in the loop below.
+	unsafe {
+		scratch.tmpDists.SetLen(n)
+		scratch.tmpSlots.SetLen(n)
+	}
+	var i = n - 1
+	for i >= 0 {
+		let pair = heap.Pop()
+		scratch.tmpDists[i] = pair.0
+		scratch.tmpSlots[i] = pair.1
+		i -= 1
+	}
+	out.Reserve(n)
+	i = 0
+	for i < n {
+		let slot = scratch.tmpSlots[i] as I64
+		out.Push(SearchHit{
+			id: slotIds[slot]
+			score: scratch.tmpDists[i]
+			meta: CloneMeta(metas[slot])
+		})
+		i += 1
+	}
+}
+
+def HnswIndex {
+	/// Scratch-backed read-only F32 `SearchLayer` using O(1) `EpochVisited` + 4-neighbor batch SIMD.
+	fun SearchLayerF32Scratch(
+		self,
+		qSlice: Slice[F32],
+		entry: I32,
+		entryDist: F32,
+		ef: I64,
+		layer: I32,
+		dataSlice: Slice[F32],
+		scratch: SearchScratch,
+	) -> DistMaxHeap {
+		let nodeCount = self.ids.Len()
+		let epoch = scratch.PrepareVisited(nodeCount)
+		scratch.visMarks[entry as I64] = epoch
+		var cands = DistMinHeap{ dists: scratch.candsDists; ids: scratch.candsIds }
+		var res = DistMaxHeap{ dists: scratch.resDists; ids: scratch.resIds }
+		cands.Clear()
+		res.Clear()
+		cands.Push(entryDist, entry)
+		res.Push(entryDist, entry)
+		var resLen: I64 = 1
+		var worstDist = entryDist
+		let dim = self.dim
+		let isCosine = self.metric == .Cosine
+		let isL2 = self.metric == .L2
+		let mMax0 = self.mMax0
+		let m = self.m
+		let isLayer0 = layer == 0
+		let visMarks = scratch.visMarks.AsSlice()
+		let l0DegSlice = self.l0Deg.AsSlice()
+		let l0AdjSlice = self.l0Adj.AsSlice()
+		let uBaseSlice = self.upperBase.AsSlice()
+		let uDegSlice = self.upperDeg.AsSlice()
+		let uAdjSlice = self.upperAdj.AsSlice()
+		fixed (qSlice, dataSlice, visMarks) {
+			fixed (l0DegSlice, l0AdjSlice, uBaseSlice) {
+				fixed (uDegSlice, uAdjSlice) {
+					// SAFETY: all slices are pinned; index slices are read-only; `visMarks` is owned by `scratch`.
+					unsafe {
+						let pq = qSlice.AsPtr()
+						let pd = dataSlice.AsPtr()
+						let vp = visMarks.AsPtr()
+						let l0DegP = l0DegSlice.AsPtr()
+						let l0AdjP = l0AdjSlice.AsPtr()
+						let uBaseP = uBaseSlice.AsPtr()
+						let uDegP = uDegSlice.AsPtr()
+						let uAdjP = uAdjSlice.AsPtr()
+						for !cands.IsEmpty() {
+							let cur = cands.Pop()
+							let curDist = cur.0
+							let curId = cur.1
+							if resLen >= ef && curDist > worstDist {
+								break
+							}
+							var deg: I64 = 0
+							var adjP: *I32 = l0AdjP
+							if isLayer0 {
+								let ci = curId as I64
+								deg = *(l0DegP + ci) as I64
+								adjP = l0AdjP + ci * mMax0
+							} else {
+								let uSlot = *(uBaseP + curId as I64) as I64 + (layer - 1) as I64
+								deg = *(uDegP + uSlot) as I64
+								adjP = uAdjP + uSlot * m
+							}
+							var i: I64 = 0
+							for i < deg {
+								let nb = *(adjP + i)
+								let nbIdx = nb as I64
+								if *(vp + nbIdx) != epoch {
+									*(vp + nbIdx) = epoch
+									let pNb = pd + nbIdx * dim
+									let d = if isL2 {
+										L2SqF32PtrSimd4(pq, pNb, dim)
+									} else if isCosine {
+										1.0 as F32 - DotF32PtrSimd4(pq, pNb, dim)
+									} else {
+										0.0 as F32 - DotF32PtrSimd4(pq, pNb, dim)
+									}
+									if resLen < ef {
+										cands.Push(d, nb)
+										res.Push(d, nb)
+										resLen += 1
+										worstDist = res.PeekDist()
+									} else if d < worstDist {
+										cands.Push(d, nb)
+										res.ReplaceTop(d, nb)
+										worstDist = res.PeekDist()
+									}
+								}
+								i += 1
+							}
+						}
+					}
+				}
+			}
+		}
+		res
+	}
+
+	/// Scratch-backed read-only SQ8 `SearchLayer` using O(1) `EpochVisited` + pure-NEON SQ8 kernels.
+	fun SearchLayerSq8Scratch(
+		self,
+		qSlice: Slice[F32],
+		qSum: F32,
+		entry: I32,
+		entryDist: F32,
+		ef: I64,
+		layer: I32,
+		codeSlice: Slice[U8],
+		scratch: SearchScratch,
+	) -> DistMaxHeap {
+		let nodeCount = self.ids.Len()
+		let epoch = scratch.PrepareVisited(nodeCount)
+		scratch.visMarks[entry as I64] = epoch
+		var cands = DistMinHeap{ dists: scratch.candsDists; ids: scratch.candsIds }
+		var res = DistMaxHeap{ dists: scratch.resDists; ids: scratch.resIds }
+		cands.Clear()
+		res.Clear()
+		cands.Push(entryDist, entry)
+		res.Push(entryDist, entry)
+		var resLen: I64 = 1
+		var worstDist = entryDist
+		let dim = self.dim
+		let isCosine = self.metric == .Cosine
+		let isL2 = self.metric == .L2
+		let mMax0 = self.mMax0
+		let m = self.m
+		let isLayer0 = layer == 0
+		let visMarks = scratch.visMarks.AsSlice()
+		let l0DegSlice = self.l0Deg.AsSlice()
+		let l0AdjSlice = self.l0Adj.AsSlice()
+		let uBaseSlice = self.upperBase.AsSlice()
+		let uDegSlice = self.upperDeg.AsSlice()
+		let uAdjSlice = self.upperAdj.AsSlice()
+		let minSlice = self.sq8Min.AsSlice()
+		let scaleSlice = self.sq8Scale.AsSlice()
+		fixed (qSlice, codeSlice, visMarks) {
+			fixed (l0DegSlice, l0AdjSlice, uBaseSlice) {
+				fixed (uDegSlice, uAdjSlice, minSlice, scaleSlice) {
+					// SAFETY: all slices are pinned; index slices are read-only; `visMarks` is owned by `scratch`.
+					unsafe {
+						let pq = qSlice.AsPtr()
+						let pc = codeSlice.AsPtr()
+						let vp = visMarks.AsPtr()
+						let l0DegP = l0DegSlice.AsPtr()
+						let l0AdjP = l0AdjSlice.AsPtr()
+						let uBaseP = uBaseSlice.AsPtr()
+						let uDegP = uDegSlice.AsPtr()
+						let uAdjP = uAdjSlice.AsPtr()
+						let mp = minSlice.AsPtr()
+						let sp = scaleSlice.AsPtr()
+						for !cands.IsEmpty() {
+							let cur = cands.Pop()
+							let curDist = cur.0
+							let curId = cur.1
+							if resLen >= ef && curDist > worstDist {
+								break
+							}
+							var deg: I64 = 0
+							var adjP: *I32 = l0AdjP
+							if isLayer0 {
+								let ci = curId as I64
+								deg = *(l0DegP + ci) as I64
+								adjP = l0AdjP + ci * mMax0
+							} else {
+								let uSlot = *(uBaseP + curId as I64) as I64 + (layer - 1) as I64
+								deg = *(uDegP + uSlot) as I64
+								adjP = uAdjP + uSlot * m
+							}
+							var i: I64 = 0
+							for i < deg {
+								let nb = *(adjP + i)
+								let nbIdx = nb as I64
+								if *(vp + nbIdx) != epoch {
+									*(vp + nbIdx) = epoch
+									let pCode = pc + nbIdx * dim
+									let d = if isL2 {
+										L2SqSq8F32PtrSimd(pq, pCode, dim, *(mp + nbIdx), *(sp + nbIdx))
+									} else if isCosine {
+										1.0 as F32 - DotSq8F32PtrSimd(pq, pCode, dim, *(mp + nbIdx), *(sp + nbIdx), qSum)
+									} else {
+										0.0 as F32 - DotSq8F32PtrSimd(pq, pCode, dim, *(mp + nbIdx), *(sp + nbIdx), qSum)
+									}
+									if resLen < ef {
+										cands.Push(d, nb)
+										res.Push(d, nb)
+										resLen += 1
+										worstDist = res.PeekDist()
+									} else if d < worstDist {
+										cands.Push(d, nb)
+										res.ReplaceTop(d, nb)
+										worstDist = res.PeekDist()
+									}
+								}
+								i += 1
+							}
+						}
+					}
+				}
+			}
+		}
+		res
+	}
+
+	/// Zero-allocation filtered HNSW search reusing caller-owned `scratch` and writing results into `out`.
+	pub fun SearchFilteredInto(
+		self,
+		query: Slice[F32],
+		k: I64,
+		filter: Map[String, String],
+		scratch: SearchScratch,
+		out: List[SearchHit],
+	) -> Unit ! VecError {
+		out.Clear()
+		let vcode = ValidateVectorCode(query, self.dim)
+		if vcode == 1 {
+			return .Err(VecError.New(.DimMismatch, "query length does not match index dim"))
+		}
+		if vcode == 2 {
+			return .Err(VecError.New(.InvalidVector, "query contains NaN or Inf"))
+		}
+		if k <= 0 || self.liveCount == 0 || self.entryPoint < 0 {
+			return .Ok(.())
+		}
+		let cap = if k < self.liveCount {
+			k
+		} else {
+			self.liveCount
+		}
+		var qSlice = query
+		var qZero = false
+		if self.metric == .Cosine {
+			scratch.normBuf.Clear()
+			qZero = NormalizeAppend(query, scratch.normBuf, self.dim)
+			qSlice = scratch.normBuf.AsSlice()
+		}
+		let qSum = if self.useSq8 {
+			SumF32(qSlice)
+		} else {
+			0.0 as F32
+		}
+		let dataSlice = self.data.AsSlice()
+		let f16Slice = self.f16Data.AsSlice()
+		let codeSlice = self.codes.AsSlice()
+		let hasFilter = filter.Len() > 0
+
+		var curr = self.entryPoint
+		var currDist = self.DistQuerySlot(qSlice, qZero, qSum, curr as I64, dataSlice, f16Slice, codeSlice)
+		var lc = self.maxLevel
+		for lc > 0 {
+			let step = self.GreedyLayer(qSlice, qZero, qSum, curr, currDist, lc, dataSlice, f16Slice, codeSlice)
+			curr = step.0
+			currDist = step.1
+			lc -= 1
+		}
+
+		var ef = if self.efSearch > cap {
+			self.efSearch
+		} else {
+			cap
+		}
+		if hasFilter {
+			let expanded = if ef * 2 > cap * 4 { ef * 2 } else { cap * 4 }
+			ef = expanded
+		}
+		let deletedCount = self.ids.Len() - self.liveCount
+		if deletedCount > 0 {
+			ef += deletedCount
+		}
+		if ef > self.ids.Len() {
+			ef = self.ids.Len()
+		}
+
+		var raw = if !self.useSq8 && !self.useF16 && !self.hasAnyZero && !qZero && UseSimdF32x4() &&
+				!UseSimdF32x8() && self.dim > 0 && qSlice.Len() >= self.dim &&
+				dataSlice.Len() >= self.ids.Len() * self.dim {
+			self.SearchLayerF32Scratch(qSlice, curr, currDist, ef, 0, dataSlice, scratch)
+		} else if self.useSq8 && !self.hasAnyZero && !qZero && UseSimdF32x4() && self.dim > 0 &&
+				qSlice.Len() >= self.dim && codeSlice.Len() >= self.ids.Len() * self.dim {
+			self.SearchLayerSq8Scratch(qSlice, qSum, curr, currDist, ef, 0, codeSlice, scratch)
+		} else {
+			self.SearchLayer(qSlice, qZero, qSum, curr, currDist, ef, 0, dataSlice, f16Slice, codeSlice)
+		}
+
+		var outHeap = DistMaxHeap{ dists: scratch.outDists; ids: scratch.outIds }
+		outHeap.Clear()
+		for !raw.IsEmpty() {
+			let p = raw.Pop()
+			let slot = p.1 as I64
+			if !self.deleted[slot] {
+				if !hasFilter || MatchesFilter(self.metas[slot], filter) {
+					if outHeap.Len() < cap {
+						outHeap.Push(p.0, p.1)
+					} else if p.0 < outHeap.PeekDist() {
+						outHeap.ReplaceTop(p.0, p.1)
+					}
+				}
+			}
+		}
+
+		if hasFilter && outHeap.Len() < cap {
+			outHeap.Clear()
+			let total = self.ids.Len()
+			var i: I64 = 0
+			for i < total {
+				if !self.deleted[i] && MatchesFilter(self.metas[i], filter) {
+					let d = self.DistQuerySlot(qSlice, qZero, qSum, i, dataSlice, f16Slice, codeSlice)
+					if outHeap.Len() < cap {
+						outHeap.Push(d, i as I32)
+					} else if d < outHeap.PeekDist() {
+						outHeap.ReplaceTop(d, i as I32)
+					}
+				}
+				i += 1
+			}
+		}
+
+		DrainHeapIntoOut(var outHeap, scratch, self.ids, self.metas, out)
+		.Ok(.())
+	}
+
+	/// Zero-allocation HNSW search reusing caller-owned `scratch` and writing top-`k` hits into `out`.
+	pub fun SearchInto(
+		self,
+		query: Slice[F32],
+		k: I64,
+		scratch: SearchScratch,
+		out: List[SearchHit],
+	) -> Unit ! VecError {
+		let empty: Map[String, String] = Map.New()
+		self.SearchFilteredInto(query, k, empty, scratch, out)
+	}
+}
+
+def FlatIndex {
+	/// Zero-allocation filtered Flat search reusing caller-owned `scratch` and writing top-`k` hits into `out`.
+	pub fun SearchFilteredInto(
+		self,
+		query: Slice[F32],
+		k: I64,
+		filter: Map[String, String],
+		scratch: SearchScratch,
+		out: List[SearchHit],
+	) -> Unit ! VecError {
+		out.Clear()
+		let vcode = ValidateVectorCode(query, self.dim)
+		if vcode == 1 {
+			return .Err(VecError.New(.DimMismatch, "query length does not match index dim"))
+		}
+		if vcode == 2 {
+			return .Err(VecError.New(.InvalidVector, "query contains NaN or Inf"))
+		}
+		if k <= 0 || self.liveCount == 0 {
+			return .Ok(.())
+		}
+		let cap = if k < self.liveCount {
+			k
+		} else {
+			self.liveCount
+		}
+		var qSlice = query
+		var qZero = false
+		if self.metric == .Cosine {
+			scratch.normBuf.Clear()
+			qZero = NormalizeAppend(query, scratch.normBuf, self.dim)
+			qSlice = scratch.normBuf.AsSlice()
+		}
+		let qSum = if self.useSq8 {
+			SumF32(qSlice)
+		} else {
+			0.0 as F32
+		}
+		let dataSlice = self.data.AsSlice()
+		let f16Slice = self.f16Data.AsSlice()
+		let codeSlice = self.codes.AsSlice()
+		let hasFilter = filter.Len() > 0
+		var heap = DistMaxHeap{ dists: scratch.outDists; ids: scratch.outIds }
+		heap.Clear()
+		let n = self.ids.Len()
+		let dim = self.dim
+		if !hasFilter && UseSimdF32x4() && !UseSimdF32x8() && dim > 0 && qSlice.Len() >= dim {
+			if !self.useSq8 && !self.useF16 && dataSlice.Len() >= n * dim {
+				self.ScanFlatF32Simd4(qSlice, qZero, dataSlice, cap, var heap)
+			} else if self.useSq8 && codeSlice.Len() >= n * dim {
+				self.ScanFlatSq8Simd4(qSlice, qZero, qSum, codeSlice, cap, var heap)
+			} else if self.useF16 && f16Slice.Len() >= n * dim {
+				self.ScanFlatF16Simd4(qSlice, qZero, f16Slice, cap, var heap)
+			} else {
+				var i: I64 = 0
+				for i < n {
+					if !self.deleted[i] {
+						let d = self.DistSlot(qSlice, qZero, qSum, i, dataSlice, f16Slice, codeSlice)
+						if heap.Len() < cap {
+							heap.Push(d, i as I32)
+						} else if d < heap.PeekDist() {
+							heap.ReplaceTop(d, i as I32)
+						}
+					}
+					i += 1
+				}
+			}
+		} else {
+			var i: I64 = 0
+			for i < n {
+				if !self.deleted[i] {
+					if !hasFilter || MatchesFilter(self.metas[i], filter) {
+						let d = self.DistSlot(qSlice, qZero, qSum, i, dataSlice, f16Slice, codeSlice)
+						if heap.Len() < cap {
+							heap.Push(d, i as I32)
+						} else if d < heap.PeekDist() {
+							heap.ReplaceTop(d, i as I32)
+						}
+					}
+				}
+				i += 1
+			}
+		}
+		DrainHeapIntoOut(var heap, scratch, self.ids, self.metas, out)
+		.Ok(.())
+	}
+
+	/// Zero-allocation Flat search reusing caller-owned `scratch` and writing top-`k` hits into `out`.
+	pub fun SearchInto(
+		self,
+		query: Slice[F32],
+		k: I64,
+		scratch: SearchScratch,
+		out: List[SearchHit],
+	) -> Unit ! VecError {
+		let empty: Map[String, String] = Map.New()
+		self.SearchFilteredInto(query, k, empty, scratch, out)
+	}
+}

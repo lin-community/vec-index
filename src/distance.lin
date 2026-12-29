@@ -467,8 +467,25 @@ pub fun SumF32(a: Slice[F32]) -> F32 {
 /// Computes the L2 norm squared in `F64` to avoid `F32` overflow/underflow during normalization.
 @NoGC
 pub fun NormSqF64(a: Slice[F32]) -> F64 {
-	var sum: F64 = 0.0
 	let n = a.Len()
+	if n <= 0 {
+		return 0.0
+	}
+	if UseSimdF32x4() {
+		var fast: F32 = 0.0 as F32
+		fixed (a) {
+			// SAFETY: `a` is pinned with length `n > 0`.
+			unsafe {
+				let pa = a.AsPtr()
+				fast = DotF32PtrSimd4(pa, pa, n)
+			}
+		}
+		let fast64 = fast as F64
+		if math.IsFinite(fast64) && fast64 >= 1.0e-20 && fast64 <= 1.0e+20 {
+			return fast64
+		}
+	}
+	var sum: F64 = 0.0
 	var i: I64 = 0
 	for i < n {
 		let v = a[i] as F64
