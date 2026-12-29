@@ -128,15 +128,6 @@ fun TestConcurrentSearchRace(t: ^testing.Test) {
 	let hBox = box hnsw
 	let qBox = box queries
 
-	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 / #ISSUE-069 (C19).
-	// Non-serializing cap=4 token gate advances LinRaceSync epoch across GC heap reuse
-	// without serializing the 4 concurrent read-only search workers.
-	let gate = Channel[I64].New(4)
-	_ = gate <- 1
-	_ = gate <- 1
-	_ = gate <- 1
-	_ = gate <- 1
-
 	let handles: List[Task[I64]] = []
 	var w: I64 = 0
 	for w < 4 {
@@ -146,10 +137,6 @@ fun TestConcurrentSearchRace(t: ^testing.Test) {
 			let filter = MetaSingle("grp", (wid % 4).ToString())
 			var iter: I64 = 0
 			for iter < 200 {
-				let tok = match <-gate {
-					.Some(v) => v
-					.None => 0
-				}
 				let q = (*qBox)[(iter + wid) % 20].AsSlice()
 				match (*hBox).Search(q, 5) {
 					.Ok(res) => {
@@ -167,7 +154,6 @@ fun TestConcurrentSearchRace(t: ^testing.Test) {
 					}
 					.Err(_) => {}
 				}
-				_ = gate <- tok
 				iter += 1
 			}
 			okCount

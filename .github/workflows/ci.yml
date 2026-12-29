@@ -16,6 +16,11 @@ jobs:
     env:
       LIN_VERSION: "0.22.0-rc.1"
     steps:
+      - name: Disable git autocrlf (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)

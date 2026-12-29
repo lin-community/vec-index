@@ -2,8 +2,7 @@
 //!
 //! File format: `[magic:"LVEC"][ver:2 LE][crc32:4 LE][dim:4 LE][kind:1][metric:1][flags:1][rsv:1][count:4 LE][live:4 LE]...`
 //! Guarded by `BuildTarget.HAS_FS` so memory-only indexes stay portable to `wasm32`/`js`.
-//! Writes go to a sibling temp file -> `Sync()` -> `Close()` -> `fs.Rename()` (C13/Windows safe).
-//! Note (C17 / #ISSUE-065): On Linux `0.20.2`, `File.Sync()` calls `fflush` only (pure Lin, zero FFI).
+//! Writes go to a sibling temp file -> `Sync()` -> `Close()` -> `fs.Rename()` (Windows safe).
 
 @file:When(BuildTarget.HAS_FS)
 
@@ -66,12 +65,7 @@ fun FinalizeSnapshotHeader(payload: List[U8]) -> List[U8] {
 	out.Push(b'C')
 	PutU16LE(out, SNAPSHOT_VER)
 	PutU32LE(out, crc)
-	var i: I64 = 0
-	let n = pSlice.Len()
-	for i < n {
-		out.Push(pSlice[i])
-		i += 1
-	}
+	out.AppendSlice(pSlice)
 	out
 }
 
@@ -576,6 +570,30 @@ def HnswIndex {
 		}
 		if r.Rem() != 0 {
 			return .Err(VecError.New(.Corrupt, "unexpected trailing bytes in snapshot"))
+		}
+		if hdr.count > 0 && nodeLevel[entryPoint as I64] != maxLevel {
+			return .Err(VecError.New(.Corrupt, "HNSW entryPoint level does not match maxLevel"))
+		}
+		// Validate every upper-layer neighbor actually exists at that layer to prevent OOB traversal.
+		i = 0
+		for i < hdr.count {
+			let lvl = nodeLevel[i]
+			var lc: I32 = 1
+			for lc <= lvl {
+				let uSlot = upperBase[i] as I64 + (lc - 1) as I64
+				let degU = upperDeg[uSlot] as I64
+				let baseU = uSlot * m
+				var j: I64 = 0
+				for j < degU {
+					let nb = upperAdj[baseU + j] as I64
+					if nodeLevel[nb] < lc {
+						return .Err(VecError.New(.Corrupt, "upper neighbor level below edge layer"))
+					}
+					j += 1
+				}
+				lc += 1
+			}
+			i += 1
 		}
 		var hasAnyZero = false
 		i = 0
