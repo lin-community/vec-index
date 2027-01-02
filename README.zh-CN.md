@@ -4,11 +4,11 @@
 
 纯 Lin 嵌入式向量检索引擎，支持精确 `FlatIndex`、扁平 Arena `HnswIndex`、基于 `core.simd.{F32x4, F32x8, I32x4}` 与 `core.cpu.Has(...)` 的 SIMD 距离核（含 16 字节纯 NEON SQ8 解包核、8 路 SIMD `F16 -> F32` 解码核、`F32x4` `SearchLayer`/Flat 快路径与防溢出边界校验）、零分配 `SearchScratch` / `*Into` 检索接口、原生 IEEE-754 `F16` 量化（向量字节数降为 1/2）与 SQ8 标量量化（向量字节数降为 1/4）、元数据过滤、逻辑删除（Tombstone）与带 CRC32 校验的单文件快照持久化。
 
-零外部依赖。纯 Lin 内存核心可直接编译至 native、`wasm32` 与 `js`（文件系统快照逻辑隔离在 `@file:When(BuildTarget.HAS_FS)` 的 `src/snapshot.lin` 与 `src/snapshot_codec.lin` 中）。
+零外部依赖。纯 Lin 内存核心可直接编译至 native、`wasm32` 与 `js`（文件系统快照逻辑隔离在 `@file:When(BuildTarget.HAS_FS)` 的 `src/snapshot.lin`、`src/snapshot_hnsw.lin` 与 `src/snapshot_codec.lin` 中）。
 
 ## 环境要求
 
-- Lin `>= 0.22.0-rc.1`（`https://github.com/linlang-dev/lin`）
+- Lin `>= 0.22.0`（`https://github.com/linlang-dev/lin`）
 
 ## 安装
 
@@ -16,7 +16,7 @@
 
 ```toml
 [dependencies]
-vec_index = { pkg = "lin-community/vec-index", version = "0.3.0" }
+vec_index = { pkg = "lin-community/vec-index", version = "0.3.2" }
 ```
 
 ## 快速开始
@@ -84,36 +84,32 @@ let restored = try vec_index.HnswIndex.Load("index.lvec")
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan -v .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-已在 `aarch64-macos` 使用官方 `Lin 0.22.0-rc.1` 实测通过：
+已在 `aarch64-macos` 使用 `Lin 0.22.0` 实测通过（`vec-index` `0.3.2`）：
 - `lin fmt --check .`：PASS
 - `lin check --deny-warnings --include-tests`（`native`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi`）：4/4 PASS（`0` 警告）
-- `lin test --no-cache -v .`：17/17 PASS（1.13s；含 F32/SQ8/F16 边界维度 SIMD 差分测试、`SearchInto` 一致性与错误处理测试，以及 `TestHnswRecall10k128D`）
-- `lin test --no-cache --race -v .`：17/17 PASS（5.23s，零数据竞争；覆盖并发只读 `Search` 与每 worker 独立 `SearchScratch` 的 `SearchInto` 压力测试）
+- `lin test --no-cache .`：17/17 PASS（含 F32/SQ8/F16 边界维度 SIMD 差分测试、`SearchInto` 一致性与错误处理测试，以及 `TestHnswRecall10k128D`）
+- `lin test --no-cache --opt speed .`：17/17 PASS
+- `lin test --no-cache --race .`：17/17 PASS（零数据竞争；覆盖并发只读 `Search` 与每 worker 独立 `SearchScratch` 的 `SearchInto` 压力测试）
+- `lin test --no-cache --ubsan .`：17/17 PASS（零未定义行为；覆盖全部 SIMD 指针核）
 
-## 性能基准（Apple M6，`Lin 0.22.0-rc.1 --opt speed`）
+## 性能基准（`v0.3.2`，`Lin 0.22.0 --opt speed`）
 
-于 Apple M6（`aarch64-macos`，`Lin 0.22.0-rc.1 --opt speed`）同机前后对比实测（C 参考为严格 `clang -O3 -mcpu=native`，未开 `-ffast-math`）：
+于 `aarch64-macos` 执行 `lin bench --opt speed --time 100ms --samples 3 .` 实测：
 
-| 测试项 | `v0.2.5`（优化前） | `v0.3.0`（`Search` / 核函数） | `v0.3.0`（`SearchInto`） | 加速比 | C `-O3` 参考 |
+| 基准项 | 中位数 | 均值 | 吞吐量 | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `L2SqSq8Pair 1536D` | `4.816 us` | `0.259 us` | - | **18.6×** | `0.716 us` |
-| `FlatSearch SQ8 10k × 128D` (k=10) | `1678.0 us` | `191.2 us` | `193.8 us` | **8.8×** | `259.3 us` (扫描) |
-| `DotSq8F32 1536D` | `1.485 us` | `0.194 us` | - | **7.7×** | `0.681 us` |
-| `L2SqSq8F32 1536D` | `1.493 us` | `0.229 us` | - | **6.5×** | - |
-| `DotSq8Pair 1536D` | `2.028 us` | `0.350 us` | - | **5.8×** | - |
-| `DotF16F32 1536D` | `7.174 us` | `1.294 us` | - | **5.5×** | - |
-| `FlatSearch F16 10k × 128D` (k=10) | `6687.0 us` | `1225.3 us` | - | **5.5×** | - |
-| `HnswSearch SQ8 2k × 128D` (k=10) | `133.9 us` | `57.6 us` | `44.8 us` | **3.0×** | - |
-| `HnswInsert SQ8 2k × 128D` | `688.1 ms` | `316.6 ms` | - | **2.2×** | - |
-| `HnswSearch F32 2k × 128D` (k=10) | `62.23 us` | `53.91 us` | `40.80 us` | **1.53×** | - |
-| `HnswInsert F32 2k × 128D` | `212.1 ms` | `157.7 ms` | - | **1.35×** | - |
-| `FlatSearch F32 10k × 128D` (k=10) | `128.1 us` | `109.9 us` | `107.3 us` | **1.19×** | `211.1 us` (扫描) |
+| `BenchDot1536` | `113.8 ns` | `113.2 ns` | `100.56 GB/s` | `0 B` | `0` |
+| `BenchFlatSearch10k_128D` | `130.6 us` | `133.4 us` | - | `2.7 KB` | `25` |
+| `BenchHnswSearch10k_128D` | `53.4 us` | `52.7 us` | - | `9.5 KB` | `35` |
+| `BenchHnswInsert1k_128D` | `79.4 ms` | `79.4 ms` | - | `1.8 MB` | `1226` |
 
 说明：SQ8 核每轮通过 `I32x4` zip 转置与比特精确 IEEE-754 浮点解包（`0..255` + `F32x4.Fma`）并行处理 16 字节；F16 核每轮 SIMD 解码 8 个半精度浮点并精确处理零、非规格化数、Inf 与 NaN；`SearchInto`/`SearchFilteredInto` 复用调用方持有的 `SearchScratch`（O(1) epoch 访问标记重置），同时保持索引本体严格只读与并发无竞争。
 

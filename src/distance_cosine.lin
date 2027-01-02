@@ -1,0 +1,326 @@
+//! `@NoGC` SIMD-accelerated sum, L2 norm, and cosine distance kernels (`core.simd.{F32x4, F32x8}`
+//! gated by `core.cpu.Has(...)` with portable scalar and overflow-safe `F64` fallbacks).
+
+import core.cpu
+import core.math
+import core.simd
+
+// --- Sum kernels ---
+
+/// Naive scalar sum reference kernel.
+@NoGC
+fun SumF32Scalar(a: Slice[F32]) -> F32 {
+	var s0: F32 = 0.0 as F32
+	var s1: F32 = 0.0 as F32
+	var s2: F32 = 0.0 as F32
+	var s3: F32 = 0.0 as F32
+	let dim = a.Len()
+	var i: I64 = 0
+	let limit = dim - (dim & 3)
+	for i < limit {
+		s0 += a[i]
+		s1 += a[i + 1]
+		s2 += a[i + 2]
+		s3 += a[i + 3]
+		i += 4
+	}
+	var sum = s0 + s1 + (s2 + s3)
+	for i < dim {
+		sum += a[i]
+		i += 1
+	}
+	sum
+}
+
+/// 128-bit `core.simd.F32x4.Load` sum kernel (4-way unrolled).
+@NoGC
+fun SumF32Simd4(a: Slice[F32]) -> F32 {
+	let dim = a.Len()
+	if dim <= 0 {
+		return 0.0 as F32
+	}
+	var sum: F32 = 0.0 as F32
+	fixed (a) {
+		// SAFETY: `a` is pinned with length `dim`; overflow-safe subtraction checks guard all loads.
+		unsafe {
+			let pa = a.AsPtr()
+			var acc0 = simd.F32x4.Zero()
+			var acc1 = simd.F32x4.Zero()
+			var acc2 = simd.F32x4.Zero()
+			var acc3 = simd.F32x4.Zero()
+			var i: I64 = 0
+			for dim - i >= 16 {
+				acc0 = acc0.Add(simd.F32x4.Load(pa + i))
+				acc1 = acc1.Add(simd.F32x4.Load(pa + i + 4))
+				acc2 = acc2.Add(simd.F32x4.Load(pa + i + 8))
+				acc3 = acc3.Add(simd.F32x4.Load(pa + i + 12))
+				i += 16
+			}
+			for dim - i >= 4 {
+				acc0 = acc0.Add(simd.F32x4.Load(pa + i))
+				i += 4
+			}
+			sum = acc0.Add(acc1).Add(acc2.Add(acc3)).Sum()
+			for i < dim {
+				sum += *(pa + i)
+				i += 1
+			}
+		}
+	}
+	sum
+}
+
+/// 256-bit `core.simd.F32x8` sum kernel (zero `unsafe`).
+@NoGC
+fun SumF32Simd8(a: Slice[F32]) -> F32 {
+	var acc = simd.F32x8.Zero()
+	let dim = a.Len()
+	var i: I64 = 0
+	let limit8 = dim - (dim & 7)
+	for i < limit8 {
+		let va = simd.F32x8.FromHalves(
+			simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3]),
+			simd.F32x4.New(a[i + 4], a[i + 5], a[i + 6], a[i + 7]),
+		)
+		acc = acc.Add(va)
+		i += 8
+	}
+	var sum = acc.Sum()
+	if i + 4 <= dim {
+		let va = simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3])
+		sum += va.Sum()
+		i += 4
+	}
+	for i < dim {
+		sum += a[i]
+		i += 1
+	}
+	sum
+}
+
+/// Computes the sum of elements in `a`.
+@NoGC
+pub fun SumF32(a: Slice[F32]) -> F32 {
+	if UseSimdF32x8() {
+		SumF32Simd8(a)
+	} else if UseSimdF32x4() {
+		SumF32Simd4(a)
+	} else {
+		SumF32Scalar(a)
+	}
+}
+
+/// Computes the L2 norm squared in `F64` to avoid `F32` overflow/underflow during normalization.
+@NoGC
+pub fun NormSqF64(a: Slice[F32]) -> F64 {
+	let n = a.Len()
+	if n <= 0 {
+		return 0.0
+	}
+	if UseSimdF32x4() {
+		var fast: F32 = 0.0 as F32
+		fixed (a) {
+			// SAFETY: `a` is pinned with length `n > 0`.
+			unsafe {
+				let pa = a.AsPtr()
+				fast = DotF32PtrSimd4(pa, pa, n)
+			}
+		}
+		let fast64 = fast as F64
+		if math.IsFinite(fast64) && fast64 >= 1.0e-20 && fast64 <= 1.0e+20 {
+			return fast64
+		}
+	}
+	var sum: F64 = 0.0
+	var i: I64 = 0
+	for i < n {
+		let v = a[i] as F64
+		sum += v * v
+		i += 1
+	}
+	sum
+}
+
+// --- Cosine distance kernels ---
+
+/// Scalar `F64`-accumulated cosine distance reference kernel (overflow/underflow safe).
+@NoGC
+fun CosineDistF32Scalar(a: Slice[F32], b: Slice[F32]) -> F32 {
+	let dim = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	var dot: F64 = 0.0
+	var na: F64 = 0.0
+	var nb: F64 = 0.0
+	var i: I64 = 0
+	for i < dim {
+		let av = a[i] as F64
+		let bv = b[i] as F64
+		dot += av * bv
+		na += av * av
+		nb += bv * bv
+		i += 1
+	}
+	if na <= 0.0 || nb <= 0.0 {
+		return 1.0 as F32
+	}
+	let denom = math.Sqrt(na) * math.Sqrt(nb)
+	if denom <= 0.0 || !math.IsFinite(denom) {
+		return 1.0 as F32
+	}
+	let sim = dot / denom
+	(1.0 - sim) as F32
+}
+
+@NoGC
+fun FinalizeCosineFromF32(dot32: F32, na32: F32, nb32: F32, a: Slice[F32], b: Slice[F32]) -> F32 {
+	let dot = dot32 as F64
+	let na = na32 as F64
+	let nb = nb32 as F64
+	if !math.IsFinite(dot) || !math.IsFinite(na) || !math.IsFinite(nb) || na <= 0.0 || nb <= 0.0 {
+		return CosineDistF32Scalar(a, b)
+	}
+	let denom = math.Sqrt(na) * math.Sqrt(nb)
+	if denom <= 0.0 || !math.IsFinite(denom) {
+		return CosineDistF32Scalar(a, b)
+	}
+	(1.0 - dot / denom) as F32
+}
+
+/// 128-bit `core.simd.F32x4.Load` cosine distance kernel with `F64` fallback on overflow/underflow.
+@NoGC
+fun CosineDistF32Simd4(a: Slice[F32], b: Slice[F32]) -> F32 {
+	let dim = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	if dim <= 0 {
+		return 1.0 as F32
+	}
+	var dot: F32 = 0.0 as F32
+	var na: F32 = 0.0 as F32
+	var nb: F32 = 0.0 as F32
+	fixed (a, b) {
+		// SAFETY: `a` and `b` are pinned and `dim <= min(a.Len(), b.Len())`; overflow-safe subtraction checks guard all loads.
+		unsafe {
+			let pa = a.AsPtr()
+			let pb = b.AsPtr()
+			var accDot0 = simd.F32x4.Zero()
+			var accDot1 = simd.F32x4.Zero()
+			var accNa0 = simd.F32x4.Zero()
+			var accNa1 = simd.F32x4.Zero()
+			var accNb0 = simd.F32x4.Zero()
+			var accNb1 = simd.F32x4.Zero()
+			var i: I64 = 0
+			for dim - i >= 8 {
+				let va0 = simd.F32x4.Load(pa + i)
+				let vb0 = simd.F32x4.Load(pb + i)
+				let va1 = simd.F32x4.Load(pa + i + 4)
+				let vb1 = simd.F32x4.Load(pb + i + 4)
+				accDot0 = va0.Fma(vb0, accDot0)
+				accNa0 = va0.Fma(va0, accNa0)
+				accNb0 = vb0.Fma(vb0, accNb0)
+				accDot1 = va1.Fma(vb1, accDot1)
+				accNa1 = va1.Fma(va1, accNa1)
+				accNb1 = vb1.Fma(vb1, accNb1)
+				i += 8
+			}
+			for dim - i >= 4 {
+				let va = simd.F32x4.Load(pa + i)
+				let vb = simd.F32x4.Load(pb + i)
+				accDot0 = va.Fma(vb, accDot0)
+				accNa0 = va.Fma(va, accNa0)
+				accNb0 = vb.Fma(vb, accNb0)
+				i += 4
+			}
+			dot = accDot0.Add(accDot1).Sum()
+			na = accNa0.Add(accNa1).Sum()
+			nb = accNb0.Add(accNb1).Sum()
+			for i < dim {
+				let av = *(pa + i)
+				let bv = *(pb + i)
+				dot += av * bv
+				na += av * av
+				nb += bv * bv
+				i += 1
+			}
+		}
+	}
+	FinalizeCosineFromF32(dot, na, nb, a, b)
+}
+
+/// 256-bit `core.simd.F32x8` cosine distance kernel with `F64` fallback on overflow/underflow.
+@NoGC
+fun CosineDistF32Simd8(a: Slice[F32], b: Slice[F32]) -> F32 {
+	let dim = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	if dim <= 0 {
+		return 1.0 as F32
+	}
+	var accDot = simd.F32x8.Zero()
+	var accNa = simd.F32x8.Zero()
+	var accNb = simd.F32x8.Zero()
+	var i: I64 = 0
+	let limit8 = dim - (dim & 7)
+	let useFma = BuildTarget.ARCH == .X86_64 && cpu.Has(.Avx2) && cpu.Has(.Fma)
+	if useFma {
+		for i < limit8 {
+			let va = simd.F32x8.FromHalves(
+				simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3]),
+				simd.F32x4.New(a[i + 4], a[i + 5], a[i + 6], a[i + 7]),
+			)
+			let vb = simd.F32x8.FromHalves(
+				simd.F32x4.New(b[i], b[i + 1], b[i + 2], b[i + 3]),
+				simd.F32x4.New(b[i + 4], b[i + 5], b[i + 6], b[i + 7]),
+			)
+			accDot = va.Fma(vb, accDot)
+			accNa = va.Fma(va, accNa)
+			accNb = vb.Fma(vb, accNb)
+			i += 8
+		}
+	} else {
+		for i < limit8 {
+			let va = simd.F32x8.FromHalves(
+				simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3]),
+				simd.F32x4.New(a[i + 4], a[i + 5], a[i + 6], a[i + 7]),
+			)
+			let vb = simd.F32x8.FromHalves(
+				simd.F32x4.New(b[i], b[i + 1], b[i + 2], b[i + 3]),
+				simd.F32x4.New(b[i + 4], b[i + 5], b[i + 6], b[i + 7]),
+			)
+			accDot = accDot.Add(va.Mul(vb))
+			accNa = accNa.Add(va.Mul(va))
+			accNb = accNb.Add(vb.Mul(vb))
+			i += 8
+		}
+	}
+	var dot = accDot.Sum()
+	var na = accNa.Sum()
+	var nb = accNb.Sum()
+	if i + 4 <= dim {
+		let va = simd.F32x4.New(a[i], a[i + 1], a[i + 2], a[i + 3])
+		let vb = simd.F32x4.New(b[i], b[i + 1], b[i + 2], b[i + 3])
+		dot += va.Dot(vb)
+		na += va.Dot(va)
+		nb += vb.Dot(vb)
+		i += 4
+	}
+	for i < dim {
+		let av = a[i]
+		let bv = b[i]
+		dot += av * bv
+		na += av * av
+		nb += bv * bv
+		i += 1
+	}
+	FinalizeCosineFromF32(dot, na, nb, a, b)
+}
+
+/// Computes cosine distance `1.0 - dot(a, b) / (||a|| * ||b||)`.
+///
+/// Returns `1.0` if either vector has zero norm (never divides by zero or produces `NaN`).
+/// Uses SIMD accumulation with automatic `F64` scalar fallback on overflow or underflow.
+@NoGC
+pub fun CosineDistF32(a: Slice[F32], b: Slice[F32]) -> F32 {
+	if UseSimdF32x8() {
+		CosineDistF32Simd8(a, b)
+	} else if UseSimdF32x4() {
+		CosineDistF32Simd4(a, b)
+	} else {
+		CosineDistF32Scalar(a, b)
+	}
+}

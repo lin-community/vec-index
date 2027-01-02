@@ -11,6 +11,7 @@ import core.simd
 
 /// Asymmetric SQ8 dot product over pinned raw pointers (`16 bytes/iter` via `I32x4` 8-zip transpose + `F32x4.Fma`).
 @Inline
+// SAFETY: caller pins and bounds-checks `pq[0..dim]` and `pc[0..dim]` as readable ranges.
 unsafe fun DotSq8F32PtrSimd(pq: *F32, pc: *U8, dim: I64, vmin: F32, scale: F32, qSum: F32) -> F32 {
 	let maskFF = simd.I32x4.Splat(0xFFi32)
 	let magic = simd.I32x4.Splat(0x4B000000i32)
@@ -50,6 +51,7 @@ unsafe fun DotSq8F32PtrSimd(pq: *F32, pc: *U8, dim: I64, vmin: F32, scale: F32, 
 
 /// Asymmetric SQ8 squared L2 distance over pinned raw pointers (`16 bytes/iter`).
 @Inline
+// SAFETY: caller pins and bounds-checks `pq[0..dim]` and `pc[0..dim]` as readable ranges.
 unsafe fun L2SqSq8F32PtrSimd(pq: *F32, pc: *U8, dim: I64, vmin: F32, scale: F32) -> F32 {
 	let maskFF = simd.I32x4.Splat(0xFFi32)
 	let magic = simd.I32x4.Splat(0x4B000000i32)
@@ -97,6 +99,7 @@ unsafe fun L2SqSq8F32PtrSimd(pq: *F32, pc: *U8, dim: I64, vmin: F32, scale: F32)
 /// Symmetric SQ8 dot product over pinned raw pointers using exact-integer chunked `F32x4.Fma` (`16 bytes/iter`).
 /// Each 256-byte chunk keeps every `F32x4` lane strictly below 4.2M < 2^24 (0-ULP bit-exact integer accumulation).
 @Inline
+// SAFETY: caller pins and bounds-checks `pa[0..dim]` and `pb[0..dim]` as readable ranges.
 unsafe fun DotSq8PairPtrSimd(pa: *U8, aMin: F32, aScale: F32, pb: *U8, bMin: F32, bScale: F32, dim: I64) -> F32 {
 	let maskFF = simd.I32x4.Splat(0xFFi32)
 	let magic = simd.I32x4.Splat(0x4B000000i32)
@@ -150,6 +153,7 @@ unsafe fun DotSq8PairPtrSimd(pa: *U8, aMin: F32, aScale: F32, pb: *U8, bMin: F32
 
 /// Symmetric SQ8 squared L2 distance over pinned raw pointers using pure `I32x4` + `F32x4` SIMD (`16 bytes/iter`).
 @Inline
+// SAFETY: caller pins and bounds-checks `pa[0..dim]` and `pb[0..dim]` as readable ranges.
 unsafe fun L2SqSq8PairPtrSimd(pa: *U8, aMin: F32, aScale: F32, pb: *U8, bMin: F32, bScale: F32, dim: I64) -> F32 {
 	let maskFF = simd.I32x4.Splat(0xFFi32)
 	let magic = simd.I32x4.Splat(0x4B000000i32)
@@ -199,6 +203,7 @@ unsafe fun L2SqSq8PairPtrSimd(pa: *U8, aMin: F32, aScale: F32, pb: *U8, bMin: F3
 /// Normal finite IEEE-754 binary16 lanes (exponent in 1..30) use pure 128-bit NEON bitwise shifts;
 /// any block containing zero, subnormal, Inf, or NaN falls back to exact `F16 as F32` conversion.
 @Inline
+// SAFETY: caller pins and bounds-checks `pd[0..8]` (16 contiguous bytes) as readable.
 unsafe fun Load8F16AsF32x4(pd: *F16) -> struct(simd.F32x4, simd.F32x4) {
 	let raw = simd.I32x4.Load(pd as *I32)
 	let maskFFFF = simd.I32x4.Splat(0xFFFFi32)
@@ -225,6 +230,7 @@ unsafe fun Load8F16AsF32x4(pd: *F16) -> struct(simd.F32x4, simd.F32x4) {
 
 /// Asymmetric F16 dot product over pinned raw pointers (`16 elements/iter` via NEON F16 unpack + `F32x4.Fma`).
 @Inline
+// SAFETY: caller pins and bounds-checks `pq[0..dim]` and `pd[0..dim]` as readable ranges.
 unsafe fun DotF16F32PtrSimd(pq: *F32, pd: *F16, dim: I64) -> F32 {
 	var acc0 = simd.F32x4.Zero()
 	var acc1 = simd.F32x4.Zero()
@@ -256,6 +262,7 @@ unsafe fun DotF16F32PtrSimd(pq: *F32, pd: *F16, dim: I64) -> F32 {
 
 /// Asymmetric F16 squared L2 distance over pinned raw pointers (`16 elements/iter` via NEON F16 unpack + `F32x4.Fma`).
 @Inline
+// SAFETY: caller pins and bounds-checks `pq[0..dim]` and `pd[0..dim]` as readable ranges.
 unsafe fun L2SqF16F32PtrSimd(pq: *F32, pd: *F16, dim: I64) -> F32 {
 	var acc0 = simd.F32x4.Zero()
 	var acc1 = simd.F32x4.Zero()
@@ -294,6 +301,7 @@ unsafe fun L2SqF16F32PtrSimd(pq: *F32, pd: *F16, dim: I64) -> F32 {
 
 /// Symmetric F16 dot product over pinned raw pointers (`16 elements/iter` via NEON F16 unpack + `F32x4.Fma`).
 @Inline
+// SAFETY: caller pins and bounds-checks `pa[0..dim]` and `pb[0..dim]` as readable ranges.
 unsafe fun DotF16PairPtrSimd(pa: *F16, pb: *F16, dim: I64) -> F32 {
 	var acc0 = simd.F32x4.Zero()
 	var acc1 = simd.F32x4.Zero()
@@ -315,6 +323,7 @@ unsafe fun DotF16PairPtrSimd(pa: *F16, pb: *F16, dim: I64) -> F32 {
 
 /// Symmetric F16 squared L2 distance over pinned raw pointers (`8 elements/iter` via NEON F16 unpack + `F32x4.Fma`).
 @Inline
+// SAFETY: caller pins and bounds-checks `pa[0..dim]` and `pb[0..dim]` as readable ranges.
 unsafe fun L2SqF16PairPtrSimd(pa: *F16, pb: *F16, dim: I64) -> F32 {
 	var acc0 = simd.F32x4.Zero()
 	var acc1 = simd.F32x4.Zero()
@@ -339,6 +348,7 @@ unsafe fun L2SqF16PairPtrSimd(pa: *F16, pb: *F16, dim: I64) -> F32 {
 
 /// Scales `src[0..dim]` by `invNorm` into `dst[0..dim]` using 4-way unrolled `F32x4` SIMD.
 @Inline
+// SAFETY: caller pins and bounds-checks `src[0..dim]` (readable) and `dst[0..dim]` (writable).
 unsafe fun ScaleF32PtrSimd4(src: *F32, dst: *F32, dim: I64, invNorm: F32) {
 	let sv = simd.F32x4.Splat(invNorm)
 	var i: I64 = 0
